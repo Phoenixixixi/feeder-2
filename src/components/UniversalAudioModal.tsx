@@ -72,6 +72,8 @@ export const UniversalAudioModal: React.FC<UniversalAudioModalProps> = ({
     return () => {
       if (audioPlayerRef.current) {
         audioPlayerRef.current.pause();
+        audioPlayerRef.current.removeAttribute('src');
+        audioPlayerRef.current.load();
       }
       if (recordingTimerRef.current) {
         clearInterval(recordingTimerRef.current);

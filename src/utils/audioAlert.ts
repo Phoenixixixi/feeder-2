@@ -122,22 +122,32 @@ if (typeof window !== 'undefined') {
   window.addEventListener('keydown', onUserInteract, { passive: true });
 }
 
+function releaseAudioElement(audio: HTMLAudioElement | null): void {
+  if (!audio) return;
+  try {
+    audio.onended = null;
+    audio.onerror = null;
+    audio.pause();
+    audio.removeAttribute('src');
+    audio.load();
+  } catch {
+    // ignore
+  }
+}
+
 /**
  * Stops any currently active announcement audio or speech synthesis.
  */
 export function stopCurrentAlertAudio(): void {
   if (activeAudioElement) {
-    try {
-      activeAudioElement.pause();
-      activeAudioElement.currentTime = 0;
-    } catch {
-      // ignore
-    }
+    releaseAudioElement(activeAudioElement);
     activeAudioElement = null;
   }
   if (activeBufferSource) {
     try {
       activeBufferSource.stop();
+      activeBufferSource.disconnect();
+      activeBufferSource.buffer = null;
     } catch {
       // ignore
     }
@@ -472,11 +482,16 @@ export async function playCustomAudio(audioUrl: string, volume = 0.8): Promise<b
         if (activeAudioElement === audio) {
           activeAudioElement = null;
         }
+        releaseAudioElement(audio);
         finish(true);
       };
 
       audio.onerror = async (e) => {
         console.warn('Audio element error, trying Web Audio API decoding fallback:', e);
+        if (activeAudioElement === audio) {
+          activeAudioElement = null;
+        }
+        releaseAudioElement(audio);
         const webAudioSuccess = await playCustomAudioViaWebAudio(audioUrl, volume);
         finish(webAudioSuccess);
       };
@@ -487,6 +502,10 @@ export async function playCustomAudio(audioUrl: string, volume = 0.8): Promise<b
       if (playPromise !== undefined) {
         playPromise.catch(async (err) => {
           console.warn('Audio play() rejected, trying Web Audio fallback:', err);
+          if (activeAudioElement === audio) {
+            activeAudioElement = null;
+          }
+          releaseAudioElement(audio);
           const webAudioSuccess = await playCustomAudioViaWebAudio(audioUrl, volume);
           finish(webAudioSuccess);
         });

@@ -313,7 +313,8 @@ export const AdminScheduleDashboard: React.FC<AdminScheduleDashboardProps> = ({
         s.audioClosingUrl ||
         s.audioClosingFileName ||
         s.audioUrl ||
-        (s.customAudioAlerts && s.customAudioAlerts.some((a) => a.audioUrl))
+        (s.customAudioAlerts &&
+          s.customAudioAlerts.some((a) => Boolean(a.audioUrl || a.audioFileName || a.audioEnUrl || a.audioEnFileName)))
       )
   ).length;
 
@@ -377,6 +378,7 @@ export const AdminScheduleDashboard: React.FC<AdminScheduleDashboardProps> = ({
       const slotName = selectedKey.replace(/^slot_/, '');
       audioUrlToPlay =
         getScheduleAudioUrl(item, slotName, 'id') ||
+        (slotName === 'pre_open' ? appSettings?.universalPreOpenUrl : undefined) ||
         getScheduleAudioUrl(item, undefined, 'id');
       if (!audioUrlToPlay) {
         audioUrlToPlay = (await getOrFetchAudioUrl(item, slotName, 'id')) || undefined;
@@ -390,17 +392,28 @@ export const AdminScheduleDashboard: React.FC<AdminScheduleDashboardProps> = ({
 
     if (playingAudioId === item.id && audioElement) {
       audioElement.pause();
+      audioElement.removeAttribute('src');
+      audioElement.load();
+      setAudioElement(null);
       setPlayingAudioId(null);
       return;
     }
 
     if (audioElement) {
       audioElement.pause();
+      audioElement.removeAttribute('src');
+      audioElement.load();
     }
 
     const audio = new Audio(audioUrlToPlay);
-    audio.onended = () => setPlayingAudioId(null);
+    audio.onended = () => {
+      audio.removeAttribute('src');
+      audio.load();
+      setPlayingAudioId(null);
+    };
     audio.onerror = () => {
+      audio.removeAttribute('src');
+      audio.load();
       alert('Gagal memutar audio preview.');
       setPlayingAudioId(null);
     };
@@ -459,9 +472,16 @@ export const AdminScheduleDashboard: React.FC<AdminScheduleDashboardProps> = ({
       }
 
       // Opsi berdasarkan Jadwal Pemutaran (Waktu Pemicu: bilingual ID -> jeda 1.5s -> EN -> chime)
+      const isPreOpenSlot = typeToPlay === 'slot_pre_open' || typeToPlay === 'gate_soon';
       await triggerManualScheduleAnnouncement(item, {
         announcementType: typeToPlay,
         preferUploadedAudio: true,
+        ...(isPreOpenSlot && !item.audioPreOpenUrl && appSettings?.universalPreOpenUrl
+          ? { specificAudioUrl: appSettings.universalPreOpenUrl }
+          : {}),
+        ...(isPreOpenSlot && !item.audioPreOpenEnUrl && appSettings?.universalPreOpenEnUrl
+          ? { specificAudioEnUrl: appSettings.universalPreOpenEnUrl }
+          : {}),
         onPhaseChange: (phase) => {
           setManualPlayingPhase(phase);
           if (phase === 'idle') {
@@ -860,7 +880,12 @@ export const AdminScheduleDashboard: React.FC<AdminScheduleDashboardProps> = ({
               [...scheduleOptions, ...fileOptions].find((o) => o.key === currentSelectedKey) ||
               scheduleOptions[0];
 
-            const hasPreOpen = Boolean(item.audioPreOpenUrl || item.audioPreOpenFileName);
+            const hasPreOpen = Boolean(
+              item.audioPreOpenUrl ||
+              item.audioPreOpenFileName ||
+              appSettings?.universalPreOpenFileName ||
+              appSettings?.universalPreOpenUrl
+            );
             const hasGateOpen = Boolean(item.audioGateOpenUrl || item.audioGateOpenFileName);
             const hasClosing = Boolean(item.audioClosingUrl || item.audioClosingFileName || item.audioUrl);
             const customAlerts = item.customAudioAlerts || [];
@@ -1452,7 +1477,7 @@ export const AdminScheduleDashboard: React.FC<AdminScheduleDashboardProps> = ({
 
                             {/* Custom MP3 Slots (misal 5 menit sebelum keberangkatan) */}
                             {customAlerts.map((ca) => {
-                              const hasCaAudio = Boolean(ca.audioUrl);
+                              const hasCaAudio = Boolean(ca.audioUrl || ca.audioFileName || ca.audioEnUrl || ca.audioEnFileName);
                               return (
                                 <button
                                   key={ca.id}

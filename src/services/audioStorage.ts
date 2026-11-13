@@ -1,206 +1,84 @@
 /**
- * Local IndexedDB Audio Storage
- * Allows storing MP3 audio files of any size reliably in the browser,
- * bypassing Firestore's 1MB document size limit and network latency.
+ * Legacy IndexedDB Cleanup Utility.
+ * Audio files are no longer stored in IndexedDB so Smart TVs and low-memory browsers
+ * never overflow memory or storage quotas. Instead, all MP3 audio streams directly
+ * from MongoDB via `/api/audio/stream/:key`.
  */
 
-const DB_NAME = 'feeder_audio_db';
-const DB_VERSION = 1;
-const STORE_NAME = 'audio_files';
+const LEGACY_DB_NAME = 'feeder_audio_db';
 
-interface AudioRecord {
-  key: string; // e.g. `${scheduleId}_${slot}`
+export interface AudioRecord {
+  key: string;
   scheduleId: string;
-  slot: string; // 'pre_open' | 'gate_open' | 'closing' | 'default'
+  slot: string;
   dataUrl: string;
   updatedAt: string;
 }
 
-let persistenceRequested = false;
+let purgePromise: Promise<void> | null = null;
 
 /**
- * Requests persistent browser storage so TV/kiosk browsers do not evict IndexedDB audio cache.
+ * Deletes any leftover `feeder_audio_db` IndexedDB database from older versions
+ * so Smart TV browsers immediately reclaim storage/memory.
  */
-export async function ensurePersistentAudioStorage(): Promise<boolean> {
-  if (typeof navigator === 'undefined' || !navigator.storage?.persist) {
-    return false;
-  }
-  try {
-    const alreadyPersisted = await navigator.storage.persisted?.();
-    if (alreadyPersisted) return true;
-    return await navigator.storage.persist();
-  } catch {
-    return false;
-  }
-}
-
-function openAudioDb(): Promise<IDBDatabase> {
-  if (!persistenceRequested) {
-    persistenceRequested = true;
-    void ensurePersistentAudioStorage();
-  }
-  return new Promise((resolve, reject) => {
+export function purgeLegacyIndexedDB(): Promise<void> {
+  if (purgePromise) return purgePromise;
+  purgePromise = new Promise((resolve) => {
     if (typeof window === 'undefined' || !window.indexedDB) {
-      reject(new Error('IndexedDB not supported'));
+      resolve();
       return;
     }
-
-    const request = window.indexedDB.open(DB_NAME, DB_VERSION);
-
-    request.onupgradeneeded = (e) => {
-      const db = (e.target as IDBOpenDBRequest).result;
-      if (!db.objectStoreNames.contains(STORE_NAME)) {
-        const store = db.createObjectStore(STORE_NAME, { keyPath: 'key' });
-        store.createIndex('scheduleId', 'scheduleId', { unique: false });
-      }
-    };
-
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
+    try {
+      const req = window.indexedDB.deleteDatabase(LEGACY_DB_NAME);
+      req.onsuccess = () => resolve();
+      req.onerror = () => resolve();
+      req.onblocked = () => resolve();
+    } catch {
+      resolve();
+    }
   });
+  return purgePromise;
+}
+
+export async function ensurePersistentAudioStorage(): Promise<boolean> {
+  return false;
 }
 
 export async function saveAudioToIndexedDB(
-  scheduleId: string,
-  slot: string,
-  dataUrl: string,
-  updatedAt: string = new Date().toISOString()
+  _scheduleId: string,
+  _slot: string,
+  _dataUrl: string,
+  _updatedAt?: string
 ): Promise<void> {
-  try {
-    const db = await openAudioDb();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      const store = tx.objectStore(STORE_NAME);
-      const record: AudioRecord = {
-        key: `${scheduleId}_${slot}`,
-        scheduleId,
-        slot,
-        dataUrl,
-        updatedAt,
-      };
-      console.log(`[DEBUG] saveAudioToIndexedDB: Key=${record.key}, UpdatedAt=${record.updatedAt}`);
-    const req = store.put(record);
-      req.onsuccess = () => resolve();
-      req.onerror = () => reject(req.error);
-    });
-  } catch (err) {
-    console.warn('Could not save audio to IndexedDB:', err);
-  }
+  // No-op: Audio is streamed directly from MongoDB.
 }
 
 export async function getAudioRecordFromIndexedDB(
-  scheduleId: string,
-  slot: string
+  _scheduleId: string,
+  _slot: string
 ): Promise<AudioRecord | null> {
-  try {
-    const db = await openAudioDb();
-    return new Promise((resolve) => {
-      const tx = db.transaction(STORE_NAME, 'readonly');
-      const store = tx.objectStore(STORE_NAME);
-      const req = store.get(`${scheduleId}_${slot}`);
-      req.onsuccess = () => {
-        resolve(req.result || null);
-      };
-      req.onerror = () => resolve(null);
-    });
-  } catch {
-    return null;
-  }
+  return null;
 }
 
 export async function getAudioFromIndexedDB(
-  scheduleId: string,
-  slot: string
+  _scheduleId: string,
+  _slot: string
 ): Promise<string | null> {
-  const record = await getAudioRecordFromIndexedDB(scheduleId, slot);
-  return record?.dataUrl || null;
+  return null;
 }
 
 export async function deleteAudioFromIndexedDB(
-  scheduleIdOrTrainNo: string,
-  slot: string
+  _scheduleIdOrTrainNo: string,
+  _slot: string
 ): Promise<void> {
-  try {
-    const db = await openAudioDb();
-    return new Promise((resolve) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      const store = tx.objectStore(STORE_NAME);
-
-      // 1. Direct key deletions
-      store.delete(`${scheduleIdOrTrainNo}_${slot}`);
-      if (slot === 'closing') {
-        store.delete(`${scheduleIdOrTrainNo}_default`);
-      }
-
-      // 2. Cursor scan to delete all variations matching this schedule or train number
-      const req = store.openCursor();
-      req.onsuccess = (e) => {
-        const cursor = (e.target as IDBRequest).result as IDBCursorWithValue | null;
-        if (cursor) {
-          const val = cursor.value as AudioRecord;
-          const isMatchingSchedule =
-            val.scheduleId === scheduleIdOrTrainNo ||
-            val.key.startsWith(`${scheduleIdOrTrainNo}_`);
-
-          const isMatchingSlot =
-            val.slot === slot ||
-            (slot === 'closing' && val.slot === 'default');
-
-          if (isMatchingSchedule && isMatchingSlot) {
-            cursor.delete();
-          }
-          cursor.continue();
-        } else {
-          resolve();
-        }
-      };
-      req.onerror = () => resolve();
-    });
-  } catch (err) {
-    console.warn('Could not delete audio from IndexedDB:', err);
-  }
+  // No-op: Audio is streamed directly from MongoDB.
 }
 
 export async function getAllLocalAudioRecords(): Promise<Record<string, Record<string, string>>> {
-  try {
-    const db = await openAudioDb();
-    return new Promise((resolve) => {
-      const tx = db.transaction(STORE_NAME, 'readonly');
-      const store = tx.objectStore(STORE_NAME);
-      const req = store.getAll();
-      req.onsuccess = () => {
-        const results: Record<string, Record<string, string>> = {};
-        const records = (req.result || []) as AudioRecord[];
-        records.forEach((r) => {
-          if (!results[r.scheduleId]) {
-            results[r.scheduleId] = {};
-          }
-          results[r.scheduleId][r.slot] = r.dataUrl;
-        });
-        resolve(results);
-      };
-      req.onerror = () => resolve({});
-    });
-  } catch {
-    return {};
-  }
+  return {};
 }
 
-/**
- * Completely clears all audio recordings stored in IndexedDB.
- */
 export async function clearAllAudioFromIndexedDB(): Promise<void> {
-  try {
-    const db = await openAudioDb();
-    return new Promise((resolve) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      const store = tx.objectStore(STORE_NAME);
-      const req = store.clear();
-      req.onsuccess = () => resolve();
-      req.onerror = () => resolve();
-    });
-  } catch (err) {
-    console.warn('Could not clear all audio from IndexedDB:', err);
-  }
+  purgePromise = null;
+  await purgeLegacyIndexedDB();
 }
-

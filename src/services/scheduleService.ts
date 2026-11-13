@@ -1,12 +1,5 @@
 import { FeederSchedule, INITIAL_SCHEDULES, addMinutesToTime, calculateDurationMinutes, CustomAudioAlert } from '../data/scheduleData';
-import {
-  saveAudioToIndexedDB,
-  getAudioFromIndexedDB,
-  getAudioRecordFromIndexedDB,
-  deleteAudioFromIndexedDB,
-  getAllLocalAudioRecords,
-  clearAllAudioFromIndexedDB,
-} from './audioStorage';
+import { purgeLegacyIndexedDB } from './audioStorage';
 
 export type AudioSlot = 'pre_open' | 'gate_open' | 'closing' | 'default';
 export type AudioLanguage = 'id' | 'en';
@@ -21,7 +14,12 @@ export interface AppSettings {
   updatedBy?: string;
 }
 
-// In-memory schedules cache for instant UI updates and zero-latency playback
+// Immediately purge any legacy IndexedDB storage (`feeder_audio_db`) so Smart TVs reclaim RAM/disk
+if (typeof window !== 'undefined') {
+  void purgeLegacyIndexedDB();
+}
+
+// In-memory schedules cache (lightweight metadata + HTTP stream URLs only, zero base64 blobs)
 let inMemorySchedules: FeederSchedule[] = INITIAL_SCHEDULES.map((s) => ({ ...s }));
 const subscribers = new Set<(schedules: FeederSchedule[]) => void>();
 
@@ -34,6 +32,26 @@ let inMemorySettings: AppSettings = {
   universalPreOpenEnFileName: undefined,
 };
 const settingsSubscribers = new Set<(settings: AppSettings) => void>();
+
+// Short-lived lightweight metadata cache for audio keys in MongoDB
+interface AudioMetaEntry {
+  key: string;
+  fileName?: string;
+  aliasFor?: string | null;
+  updatedAt?: string;
+}
+let audioMetaCache: Map<string, AudioMetaEntry> = new Map();
+let audioMetaFetchedAt = 0;
+let hasFetchedSchedulesFromDb = false;
+
+export function buildAudioStreamUrl(key: string, updatedAt?: string): string {
+  const version = updatedAt ? `?v=${encodeURIComponent(updatedAt)}` : '';
+  return `/api/audio/stream/${encodeURIComponent(key)}${version}`;
+}
+
+function isDataUrl(val?: string | null): boolean {
+  return typeof val === 'string' && val.startsWith('data:');
+}
 
 export function notifySubscribers() {
   const snapshot = inMemorySchedules.map((s) => ({ ...s }));
@@ -55,6 +73,41 @@ function notifySettingsSubscribers() {
       console.warn('Settings listener error:', err);
     }
   });
+}
+
+/**
+ * Fetches lightweight audio metadata from MongoDB (/api/audio) without downloading binary/base64 payloads.
+ */
+async function refreshAudioMetaCache(force = false): Promise<Map<string, AudioMetaEntry>> {
+  const now = Date.now();
+  if (!force && audioMetaCache.size > 0 && now - audioMetaFetchedAt < 4000) {
+    return audioMetaCache;
+  }
+  try {
+    const res = await fetch('/api/audio');
+    if (res.ok) {
+      const list = await res.json();
+      if (Array.isArray(list)) {
+        const nextMap = new Map<string, AudioMetaEntry>();
+        for (const item of list) {
+          const k = item?.key || item?._id;
+          if (k) {
+            nextMap.set(k, {
+              key: k,
+              fileName: item.fileName,
+              aliasFor: item.aliasFor || null,
+              updatedAt: item.updatedAt,
+            });
+          }
+        }
+        audioMetaCache = nextMap;
+        audioMetaFetchedAt = now;
+      }
+    }
+  } catch (err) {
+    console.warn('Could not fetch audio metadata from MongoDB:', err);
+  }
+  return audioMetaCache;
 }
 
 /**
@@ -86,6 +139,7 @@ async function uploadAudioToMongo(
 
     xhr.onload = () => {
       if (xhr.status >= 200 && xhr.status < 300) {
+        audioMetaFetchedAt = 0;
         try {
           resolve(JSON.parse(xhr.responseText));
         } catch {
@@ -103,7 +157,6 @@ async function uploadAudioToMongo(
 
 /**
  * Saves audio to cloud database (MongoDB Atlas).
- * Retained for backwards compatibility with any callers expecting this method.
  */
 export async function saveAudioToFirestoreChunks(
   audioKey: string,
@@ -133,16 +186,20 @@ export async function saveAudioToFirestoreChunks(
 }
 
 /**
- * Fetches audio dataUrl from MongoDB Atlas cloud.
+ * Resolves lightweight stream info for an audio key from MongoDB (zero bulk downloads).
  */
-export async function fetchAudioFromFirestoreChunks(audioKey: string): Promise<{ dataUrl: string; updatedAt: string } | null> {
+export async function fetchAudioFromFirestoreChunks(
+  audioKey: string
+): Promise<{ dataUrl: string; updatedAt: string } | null> {
   try {
     const res = await fetch(`/api/audio/${encodeURIComponent(audioKey)}`);
     if (!res.ok) return null;
     const data = await res.json();
-    return { dataUrl: data.dataUrl || '', updatedAt: data.updatedAt || new Date().toISOString() };
+    const updatedAt = data.updatedAt || new Date().toISOString();
+    const streamUrl = data.streamUrl || buildAudioStreamUrl(data.key || audioKey, updatedAt);
+    return { dataUrl: streamUrl, updatedAt };
   } catch (err) {
-    console.warn(`Could not fetch audio ${audioKey} from MongoDB:`, err);
+    console.warn(`Could not fetch audio metadata ${audioKey} from MongoDB:`, err);
     return null;
   }
 }
@@ -152,6 +209,7 @@ export async function fetchAudioFromFirestoreChunks(audioKey: string): Promise<{
  */
 export async function deleteAudioFromFirestoreChunks(audioKey: string): Promise<void> {
   try {
+    audioMetaFetchedAt = 0;
     await fetch(`/api/audio/${encodeURIComponent(audioKey)}`, {
       method: 'DELETE',
     });
@@ -161,7 +219,7 @@ export async function deleteAudioFromFirestoreChunks(audioKey: string): Promise<
 }
 
 /**
- * Applies resolved audio data URL into in-memory schedule and notifies subscribers.
+ * Applies resolved lightweight stream URL into in-memory schedule.
  */
 function applyAudioUrlToSchedule(
   schedule: FeederSchedule,
@@ -205,161 +263,12 @@ function applyAudioUrlToSchedule(
   }
 }
 
-let isSyncingAudios = false;
-let hasFetchedSchedulesFromDb = false;
-
 /**
- * Synchronizes missing audio files from MongoDB Atlas into local IndexedDB and in-memory schedules.
- * Guarantees that when TV screen opens, all uploaded MP3 files stream and play immediately.
+ * Retained for API compatibility: no longer pre-downloads binaries into browser RAM or IndexedDB.
+ * Audio now streams directly from MongoDB on demand via /api/audio/stream/:key.
  */
-export async function syncMissingAudiosFromFirestore(schedules: FeederSchedule[]): Promise<boolean> {
-  if (isSyncingAudios) return false;
-  isSyncingAudios = true;
-
-  let anyUpdated = false;
-  try {
-    let remoteMetaMap: Map<string, string> | null = null;
-    try {
-      const metaRes = await fetch('/api/audio');
-      if (metaRes.ok) {
-        const metaList = await metaRes.json();
-        if (Array.isArray(metaList)) {
-          remoteMetaMap = new Map<string, string>();
-          for (const m of metaList) {
-            if (m?.key) remoteMetaMap.set(m.key, m.updatedAt || '');
-          }
-        }
-      }
-    } catch {
-      // Fallback to direct fetches if metadata endpoint fails
-    }
-
-    const resolveRemoteKey = (keys: string[]): string | null => {
-      if (!remoteMetaMap) return keys[0];
-      return keys.find((k) => remoteMetaMap!.has(k)) || null;
-    };
-
-    const syncSlot = async (
-      s: FeederSchedule,
-      cleanNo: string,
-      localSlot: string,
-      candidateKeys: string[],
-      apply: (url: string) => void
-    ) => {
-      const targetKey = resolveRemoteKey(candidateKeys);
-      if (!targetKey) return;
-
-      const cached = await getAudioRecordFromIndexedDB(s.id, localSlot);
-      const remoteUpdatedAt = remoteMetaMap?.get(targetKey);
-      if (cached && remoteMetaMap && (!remoteUpdatedAt || new Date(remoteUpdatedAt) <= new Date(cached.updatedAt))) {
-        apply(cached.dataUrl);
-        return;
-      }
-
-      let cloud = await fetchAudioFromFirestoreChunks(targetKey);
-      if (!cloud && !remoteMetaMap) {
-        for (const fallbackKey of candidateKeys.slice(1)) {
-          cloud = await fetchAudioFromFirestoreChunks(fallbackKey);
-          if (cloud) break;
-        }
-      }
-
-      if (cloud && cloud.dataUrl && (!cached || new Date(cloud.updatedAt) > new Date(cached.updatedAt))) {
-        await saveAudioToIndexedDB(s.id, localSlot, cloud.dataUrl, cloud.updatedAt);
-        await saveAudioToIndexedDB(cleanNo, localSlot, cloud.dataUrl, cloud.updatedAt);
-        apply(cloud.dataUrl);
-        anyUpdated = true;
-      } else if (cached) {
-        apply(cached.dataUrl);
-      }
-    };
-
-    for (const s of schedules) {
-      const cleanNo = s.whooshTrainNo.replace(/[^a-zA-Z0-9]/g, '_');
-
-      // Check ID slots
-      const idSlots: { slot: AudioSlot; fileName?: string; url?: string }[] = [
-        { slot: 'pre_open', fileName: s.audioPreOpenFileName, url: s.audioPreOpenUrl },
-        { slot: 'gate_open', fileName: s.audioGateOpenFileName, url: s.audioGateOpenUrl },
-        { slot: 'closing', fileName: s.audioClosingFileName || s.audioFileName, url: s.audioClosingUrl || s.audioUrl },
-      ];
-
-      for (const item of idSlots) {
-        if (item.fileName && (!item.url || item.url === '')) {
-          await syncSlot(
-            s,
-            cleanNo,
-            item.slot,
-            [`${s.id}_${item.slot}`, `${cleanNo}_${item.slot}`],
-            (url) => applyAudioUrlToSchedule(s, item.slot, url, 'id')
-          );
-        }
-      }
-
-      // Check EN slots
-      const enSlots: { slot: AudioSlot; fileName?: string; url?: string }[] = [
-        { slot: 'pre_open', fileName: s.audioPreOpenEnFileName, url: s.audioPreOpenEnUrl },
-        { slot: 'gate_open', fileName: s.audioGateOpenEnFileName, url: s.audioGateOpenEnUrl },
-        { slot: 'closing', fileName: s.audioClosingEnFileName || s.audioEnFileName, url: s.audioClosingEnUrl || s.audioEnUrl },
-      ];
-
-      for (const item of enSlots) {
-        if (item.fileName && (!item.url || item.url === '')) {
-          await syncSlot(
-            s,
-            cleanNo,
-            `${item.slot}_en`,
-            [`${s.id}_${item.slot}_en`, `${cleanNo}_${item.slot}_en`],
-            (url) => applyAudioUrlToSchedule(s, item.slot, url, 'en')
-          );
-        }
-      }
-
-      // Check custom alerts
-      if (s.customAudioAlerts && s.customAudioAlerts.length > 0) {
-        for (const ca of s.customAudioAlerts) {
-          if (ca.audioFileName && (!ca.audioUrl || ca.audioUrl === '')) {
-            const cached = await getAudioRecordFromIndexedDB(s.id, `custom_${ca.id}`);
-            const cloud = await fetchAudioFromFirestoreChunks(`${s.id}_custom_${ca.id}`) || 
-                          await fetchAudioFromFirestoreChunks(`${cleanNo}_custom_${ca.id}`) ||
-                          await fetchAudioFromFirestoreChunks(`global_custom_${ca.id}`);
-            
-            if (cloud && (!cached || new Date(cloud.updatedAt) > new Date(cached.updatedAt))) {
-              await saveAudioToIndexedDB(s.id, `custom_${ca.id}`, cloud.dataUrl, cloud.updatedAt);
-              ca.audioUrl = cloud.dataUrl;
-              anyUpdated = true;
-            } else if (cached) {
-              ca.audioUrl = cached.dataUrl;
-            }
-          }
-
-          if (ca.audioEnFileName && (!ca.audioEnUrl || ca.audioEnUrl === '')) {
-            const cached = await getAudioRecordFromIndexedDB(s.id, `custom_${ca.id}_en`);
-            const cloud = await fetchAudioFromFirestoreChunks(`${s.id}_custom_${ca.id}_en`) || 
-                          await fetchAudioFromFirestoreChunks(`${cleanNo}_custom_${ca.id}_en`) ||
-                          await fetchAudioFromFirestoreChunks(`global_custom_${ca.id}_en`);
-
-            if (cloud && (!cached || new Date(cloud.updatedAt) > new Date(cached.updatedAt))) {
-              await saveAudioToIndexedDB(s.id, `custom_${ca.id}_en`, cloud.dataUrl, cloud.updatedAt);
-              ca.audioEnUrl = cloud.dataUrl;
-              anyUpdated = true;
-            } else if (cached) {
-              ca.audioEnUrl = cached.dataUrl;
-            }
-          }
-        }
-      }
-    }
-  } catch (err) {
-    console.warn('Error syncing missing audios from MongoDB:', err);
-  } finally {
-    isSyncingAudios = false;
-  }
-
-  if (anyUpdated) {
-    notifySubscribers();
-  }
-  return anyUpdated;
+export async function syncMissingAudiosFromFirestore(_schedules: FeederSchedule[]): Promise<boolean> {
+  return false;
 }
 
 /**
@@ -404,75 +313,7 @@ export function sanitizeScheduleAudio(s: FeederSchedule): FeederSchedule {
 }
 
 /**
- * Merges local IndexedDB custom audios with schedule records.
- */
-async function mergeWithLocalAudios(schedules: FeederSchedule[]): Promise<FeederSchedule[]> {
-  try {
-    const localMap = await getAllLocalAudioRecords();
-    return schedules.map((rawS) => {
-      const s = sanitizeScheduleAudio(rawS);
-      const local = localMap[s.id] || localMap[s.whooshTrainNo];
-
-      const cleanLocal = (val?: string) => {
-        if (!val) return '';
-        if (val.includes('PRIORITAS') || val.includes('/assets/aistudio/')) return '';
-        return val;
-      };
-
-      // ID audios
-      const preOpen = s.audioPreOpenUrl || cleanLocal(local?.['pre_open']) || '';
-      const gateOpen = s.audioGateOpenUrl || cleanLocal(local?.['gate_open']) || '';
-      const closing = s.audioClosingUrl || cleanLocal(local?.['closing']) || '';
-      const defaultAudio = s.audioUrl || cleanLocal(local?.['default']) || '';
-
-      // EN audios
-      const preOpenEn = s.audioPreOpenEnUrl || cleanLocal(local?.['pre_open_en']) || '';
-      const gateOpenEn = s.audioGateOpenEnUrl || cleanLocal(local?.['gate_open_en']) || '';
-      const closingEn = s.audioClosingEnUrl || cleanLocal(local?.['closing_en']) || '';
-      const defaultAudioEn = s.audioEnUrl || cleanLocal(local?.['default_en']) || '';
-
-      // Merge custom audio alerts
-      const customAlerts = (s.customAudioAlerts || [])
-        .filter((alert) => alert.id !== 'custom_gate_open_2m' && !alert.audioFileName?.includes('PRIORITAS'))
-        .map((alert) => {
-          const localAlertAudio = cleanLocal(local?.[`custom_${alert.id}`] || local?.[alert.id]);
-          const localAlertEnAudio = cleanLocal(local?.[`custom_${alert.id}_en`]);
-          const audioUrl = alert.audioUrl || localAlertAudio || undefined;
-          const audioEnUrl = alert.audioEnUrl || localAlertEnAudio || undefined;
-          return {
-            ...alert,
-            audioUrl,
-            audioEnUrl,
-          };
-        });
-
-      return {
-        ...s,
-        audioPreOpenUrl: preOpen,
-        audioGateOpenUrl: gateOpen,
-        audioClosingUrl: closing,
-        audioUrl: defaultAudio,
-        audioPreOpenEnUrl: preOpenEn,
-        audioGateOpenEnUrl: gateOpenEn,
-        audioClosingEnUrl: closingEn,
-        audioEnUrl: defaultAudioEn,
-        customAudioAlerts: customAlerts,
-        audioPreOpenFileName: s.audioPreOpenFileName,
-        audioGateOpenFileName: s.audioGateOpenFileName,
-        audioClosingFileName: s.audioClosingFileName,
-        audioPreOpenEnFileName: s.audioPreOpenEnFileName,
-        audioGateOpenEnFileName: s.audioGateOpenEnFileName,
-        audioClosingEnFileName: s.audioClosingEnFileName,
-      };
-    });
-  } catch (err) {
-    console.warn('Error merging local audios:', err);
-    return schedules;
-  }
-}
-
-/**
- * Loads schedules from MongoDB Atlas.
+ * Loads schedules from MongoDB Atlas (already includes lightweight /api/audio/stream/... links).
  */
 async function fetchSchedulesFromBackend(): Promise<FeederSchedule[]> {
   const res = await fetch('/api/schedules');
@@ -480,7 +321,7 @@ async function fetchSchedulesFromBackend(): Promise<FeederSchedule[]> {
     throw new Error(`Failed to fetch schedules: ${res.statusText}`);
   }
   const data = await res.json();
-  return Array.isArray(data) ? data : [];
+  return Array.isArray(data) ? data.map(sanitizeScheduleAudio) : [];
 }
 
 /**
@@ -492,12 +333,8 @@ export function subscribeSchedules(
 ): () => void {
   subscribers.add(onData);
 
-  // Push cached DB schedules immediately only if we have already synced from MongoDB
   if (hasFetchedSchedulesFromDb) {
-    mergeWithLocalAudios(inMemorySchedules).then((merged) => {
-      inMemorySchedules = merged;
-      onData(inMemorySchedules);
-    });
+    onData(inMemorySchedules.map((s) => ({ ...s })));
   }
 
   let isMounted = true;
@@ -508,7 +345,6 @@ export function subscribeSchedules(
       if (!isMounted) return;
 
       if (raw.length === 0) {
-        // Auto-seed if empty
         await seedDefaultSchedules();
         return;
       }
@@ -516,13 +352,9 @@ export function subscribeSchedules(
       // Sort by departureTime ascending
       raw.sort((a, b) => (a.departureTime || '').localeCompare(b.departureTime || ''));
 
-      const enriched = await mergeWithLocalAudios(raw);
       hasFetchedSchedulesFromDb = true;
-      inMemorySchedules = enriched;
+      inMemorySchedules = raw;
       notifySubscribers();
-
-      // Background audio sync
-      syncMissingAudiosFromFirestore(enriched);
     } catch (err: any) {
       if (!isMounted) return;
       console.warn('MongoDB schedules fetch note:', err.message);
@@ -533,7 +365,7 @@ export function subscribeSchedules(
   // Initial pull
   pullSchedules();
 
-  // Poll every 5 seconds for smooth cross-device synchronization
+  // Poll every 5 seconds for cross-device synchronization (payload is ~20KB with zero base64)
   const interval = setInterval(pullSchedules, 5000);
 
   return () => {
@@ -544,10 +376,10 @@ export function subscribeSchedules(
 }
 
 /**
- * Seeds all 31 official schedules into MongoDB Atlas and clears local audio caches.
+ * Seeds all 31 official schedules into MongoDB Atlas.
  */
 export async function seedDefaultSchedules(): Promise<void> {
-  await clearAllAudioFromIndexedDB();
+  await purgeLegacyIndexedDB();
 
   const res = await fetch('/api/schedules/reset', {
     method: 'POST',
@@ -557,16 +389,18 @@ export async function seedDefaultSchedules(): Promise<void> {
   }
 
   const raw = await fetchSchedulesFromBackend();
-  const enriched = await mergeWithLocalAudios(raw);
-  inMemorySchedules = enriched;
+  raw.sort((a, b) => (a.departureTime || '').localeCompare(b.departureTime || ''));
+  inMemorySchedules = raw;
   notifySubscribers();
 }
 
 /**
- * Completely clears all uploaded/attached audio files from all schedules.
+ * Completely clears all uploaded/attached audio files from all schedules & DB.
  */
 export async function clearAllAudiosFromAllSchedules(): Promise<void> {
-  await clearAllAudioFromIndexedDB();
+  await purgeLegacyIndexedDB();
+  audioMetaCache.clear();
+  audioMetaFetchedAt = 0;
 
   inMemorySchedules = inMemorySchedules.map((s) => ({
     ...s,
@@ -589,6 +423,15 @@ export async function clearAllAudiosFromAllSchedules(): Promise<void> {
     customAudioAlerts: [],
   }));
   notifySubscribers();
+
+  inMemorySettings = {
+    ...inMemorySettings,
+    universalPreOpenUrl: '',
+    universalPreOpenFileName: undefined,
+    universalPreOpenEnUrl: '',
+    universalPreOpenEnFileName: undefined,
+  };
+  notifySettingsSubscribers();
 
   try {
     await fetch('/api/schedules/clear-audios', { method: 'POST' });
@@ -660,7 +503,6 @@ export async function updateSchedule(
     }
   }
 
-  // Update in-memory immediately for zero latency
   const idx = inMemorySchedules.findIndex((s) => s.id === id);
   if (idx !== -1) {
     inMemorySchedules[idx] = {
@@ -687,43 +529,63 @@ export async function deleteSchedule(id: string): Promise<void> {
   await fetch(`/api/schedules/${encodeURIComponent(id)}`, {
     method: 'DELETE',
   });
-
-  const slots: AudioSlot[] = ['pre_open', 'gate_open', 'closing', 'default'];
-  for (const slot of slots) {
-    try {
-      await deleteAudioFromIndexedDB(id, slot);
-    } catch {
-      // ignore
-    }
-  }
 }
 
 /**
  * Attaches a custom MP3 audio announcement to a schedule for a specific event slot and language (ID/EN).
- * Saves to local IndexedDB for 0ms playback and to MongoDB Atlas Cloud for all devices.
+ * Stores binary/dataUrl ONLY in MongoDB `audio_files` and keeps lightweight stream URLs in memory.
  */
 export async function saveScheduleAudio(
   id: string,
   whooshTrainNo: string,
-  audioBase64OrDataUrl: string,
+  audioBase64OrStreamUrl: string,
   slot: AudioSlot = 'closing',
-  durationSec?: number,
+  _durationSec?: number,
   lang: AudioLanguage = 'id',
   onProgress?: (percent: number, stepText: string) => void
 ): Promise<FeederSchedule | null> {
   const cleanNo = whooshTrainNo.replace(/[^a-zA-Z0-9]/g, '_');
   const now = new Date().toISOString();
   const effectiveSlotKey = lang === 'en' ? `${slot}_en` : slot;
+  const primaryKey = `${id}_${effectiveSlotKey}`;
   const fileName =
     lang === 'en'
       ? (slot === 'pre_open' ? `${cleanNo}_2min_sebelum_buka_en.mp3` : slot === 'gate_open' ? `${cleanNo}_gate_in_dibuka_en.mp3` : `${cleanNo}_panggilan_terakhir_en.mp3`)
       : (slot === 'pre_open' ? `${cleanNo}_2min_sebelum_buka.mp3` : slot === 'gate_open' ? `${cleanNo}_gate_in_dibuka.mp3` : `${cleanNo}_panggilan_terakhir.mp3`);
 
-  onProgress?.(15, 'Menyimpan audio ke memori browser lokal...');
+  let resolvedStreamUrl = audioBase64OrStreamUrl;
 
-  // 1. Save strictly to the targeted slot in local IndexedDB
-  await saveAudioToIndexedDB(id, effectiveSlotKey, audioBase64OrDataUrl);
-  await saveAudioToIndexedDB(cleanNo, effectiveSlotKey, audioBase64OrDataUrl);
+  if (isDataUrl(audioBase64OrStreamUrl)) {
+    onProgress?.(25, 'Mengunggah audio ke MongoDB Atlas Cloud...');
+    const uploadRes = await uploadAudioToMongo(
+      {
+        key: primaryKey,
+        scheduleId: id,
+        slot: effectiveSlotKey,
+        lang,
+        fileName,
+        dataUrl: audioBase64OrStreamUrl,
+      },
+      onProgress
+    );
+
+    const versionTs = uploadRes?.updatedAt || now;
+    resolvedStreamUrl = uploadRes?.streamUrl || buildAudioStreamUrl(primaryKey, versionTs);
+
+    if (cleanNo && cleanNo !== id) {
+      await uploadAudioToMongo({
+        key: `${cleanNo}_${effectiveSlotKey}`,
+        scheduleId: id,
+        slot: effectiveSlotKey,
+        lang,
+        fileName,
+        dataUrl: '',
+        aliasFor: primaryKey,
+      }).catch(() => {});
+    }
+  } else {
+    onProgress?.(60, 'Memperbarui metadata audio...');
+  }
 
   const updates: Partial<FeederSchedule> = {
     updatedAt: now,
@@ -731,35 +593,34 @@ export async function saveScheduleAudio(
 
   if (lang === 'en') {
     if (slot === 'pre_open') {
-      updates.audioPreOpenEnUrl = audioBase64OrDataUrl;
+      updates.audioPreOpenEnUrl = resolvedStreamUrl;
       updates.audioPreOpenEnFileName = fileName;
     } else if (slot === 'gate_open') {
-      updates.audioGateOpenEnUrl = audioBase64OrDataUrl;
+      updates.audioGateOpenEnUrl = resolvedStreamUrl;
       updates.audioGateOpenEnFileName = fileName;
     } else if (slot === 'closing') {
-      updates.audioClosingEnUrl = audioBase64OrDataUrl;
+      updates.audioClosingEnUrl = resolvedStreamUrl;
       updates.audioClosingEnFileName = fileName;
     } else {
-      updates.audioEnUrl = audioBase64OrDataUrl;
+      updates.audioEnUrl = resolvedStreamUrl;
       updates.audioEnFileName = fileName;
     }
   } else {
     if (slot === 'pre_open') {
-      updates.audioPreOpenUrl = audioBase64OrDataUrl;
+      updates.audioPreOpenUrl = resolvedStreamUrl;
       updates.audioPreOpenFileName = fileName;
     } else if (slot === 'gate_open') {
-      updates.audioGateOpenUrl = audioBase64OrDataUrl;
+      updates.audioGateOpenUrl = resolvedStreamUrl;
       updates.audioGateOpenFileName = fileName;
     } else if (slot === 'closing') {
-      updates.audioClosingUrl = audioBase64OrDataUrl;
+      updates.audioClosingUrl = resolvedStreamUrl;
       updates.audioClosingFileName = fileName;
     } else {
-      updates.audioUrl = audioBase64OrDataUrl;
+      updates.audioUrl = resolvedStreamUrl;
       updates.audioFileName = fileName;
     }
   }
 
-  // 2. Optimistically update in-memory cache
   let updatedSchedule: FeederSchedule | null = null;
   const idx = inMemorySchedules.findIndex((s) => s.id === id || s.whooshTrainNo === whooshTrainNo);
   if (idx !== -1) {
@@ -771,40 +632,9 @@ export async function saveScheduleAudio(
   }
   notifySubscribers();
 
-  onProgress?.(35, 'Mengunggah audio ke MongoDB Atlas Cloud...');
-
-  // 3. Save audio document to MongoDB Atlas
-  try {
-    await uploadAudioToMongo(
-      {
-        key: `${id}_${effectiveSlotKey}`,
-        scheduleId: id,
-        slot: effectiveSlotKey,
-        lang,
-        fileName,
-        dataUrl: audioBase64OrDataUrl,
-      },
-      onProgress
-    );
-
-    if (cleanNo && cleanNo !== id) {
-      await uploadAudioToMongo({
-        key: `${cleanNo}_${effectiveSlotKey}`,
-        scheduleId: id,
-        slot: effectiveSlotKey,
-        lang,
-        fileName,
-        dataUrl: '',
-        aliasFor: `${id}_${effectiveSlotKey}`,
-      });
-    }
-  } catch (err: any) {
-    console.error('Error saving audio to MongoDB Atlas:', err);
-  }
-
   onProgress?.(92, 'Memperbarui dokumen jadwal di MongoDB Atlas...');
 
-  // 4. Update only lightweight metadata in the schedule document (audio payload lives in audio_files)
+  // Save only lightweight metadata to schedule document
   try {
     const mongoScheduleUpdates: any = {
       updatedAt: now,
@@ -867,17 +697,6 @@ export async function deleteScheduleAudio(
   const cleanNo = trainNo.replace(/[^a-zA-Z0-9]/g, '_');
   const effectiveSlotKey = lang === 'en' ? `${slot}_en` : slot;
 
-  // 1. Delete from local IndexedDB
-  await deleteAudioFromIndexedDB(id, effectiveSlotKey);
-  if (cleanNo) {
-    await deleteAudioFromIndexedDB(cleanNo, effectiveSlotKey);
-  }
-  if (slot === 'closing') {
-    const defKey = lang === 'en' ? 'default_en' : 'default';
-    await deleteAudioFromIndexedDB(id, defKey);
-    if (cleanNo) await deleteAudioFromIndexedDB(cleanNo, defKey);
-  }
-
   const updates: Partial<FeederSchedule> = {
     updatedAt: new Date().toISOString(),
   };
@@ -916,7 +735,6 @@ export async function deleteScheduleAudio(
     }
   }
 
-  // 2. Update in-memory immediately
   let updatedSchedule: FeederSchedule | null = null;
   const idx = inMemorySchedules.findIndex((s) => s.id === id || (cleanNo && s.whooshTrainNo === trainNo));
   if (idx !== -1) {
@@ -928,7 +746,6 @@ export async function deleteScheduleAudio(
   }
   notifySubscribers();
 
-  // 3. Delete from MongoDB Atlas
   try {
     await deleteAudioFromFirestoreChunks(`${id}_${effectiveSlotKey}`);
     if (cleanNo) {
@@ -938,7 +755,6 @@ export async function deleteScheduleAudio(
     console.warn('Error deleting from MongoDB:', audioErr);
   }
 
-  // 4. Update schedule in MongoDB
   try {
     const mongoUpdates: any = {
       updatedAt: new Date().toISOString(),
@@ -989,7 +805,7 @@ export async function deleteScheduleAudio(
 }
 
 /**
- * Loads audio URL from memory, local storage, or MongoDB Atlas cloud.
+ * Resolves lightweight HTTP stream URL for audio directly from DB metadata (no base64 download into RAM).
  */
 export async function getOrFetchAudioUrl(
   schedule: FeederSchedule,
@@ -999,7 +815,7 @@ export async function getOrFetchAudioUrl(
   const normSlot = slot.replace(/^slot_/, '');
   const effectiveSlotKey = lang === 'en' ? `${normSlot}_en` : normSlot;
 
-  // 1. Check in-memory schedule first
+  // 1. Check in-memory schedule stream URL first (already populated by GET /api/schedules)
   if (lang === 'en') {
     if (normSlot === 'pre_open' && schedule.audioPreOpenEnUrl) return schedule.audioPreOpenEnUrl;
     if (normSlot === 'gate_open' && schedule.audioGateOpenEnUrl) return schedule.audioGateOpenEnUrl;
@@ -1016,7 +832,7 @@ export async function getOrFetchAudioUrl(
     if (normSlot === 'default' && schedule.audioUrl) return schedule.audioUrl;
   }
 
-  // Check custom alerts in memory
+  // Check custom alerts on schedule
   if (normSlot.startsWith('custom_') || schedule.customAudioAlerts) {
     const alertId = normSlot.replace(/^custom_/, '');
     const found = (schedule.customAudioAlerts || []).find((a) => a.id === alertId || `custom_${a.id}` === normSlot);
@@ -1026,32 +842,27 @@ export async function getOrFetchAudioUrl(
     }
   }
 
+  // 2. Check lightweight audio metadata from MongoDB (/api/audio)
   const cleanNo = schedule.whooshTrainNo.replace(/[^a-zA-Z0-9]/g, '_');
-
-  // 2. Check local IndexedDB
-  const local =
-    (await getAudioFromIndexedDB(schedule.id, effectiveSlotKey)) ||
-    (await getAudioFromIndexedDB(cleanNo, effectiveSlotKey));
-  if (local) {
-    applyAudioUrlToSchedule(schedule, normSlot, local, lang);
-    return local;
+  const candidateKeys = [
+    `${schedule.id}_${effectiveSlotKey}`,
+    `${cleanNo}_${effectiveSlotKey}`,
+    `global_${effectiveSlotKey}`,
+  ];
+  if (normSlot === 'pre_open') {
+    candidateKeys.push(lang === 'en' ? 'universal_pre_open_en' : 'universal_pre_open');
   }
 
-  // 3. Fetch from MongoDB Atlas Cloud
-  try {
-    const fetched =
-      (await fetchAudioFromFirestoreChunks(`${schedule.id}_${effectiveSlotKey}`)) ||
-      (await fetchAudioFromFirestoreChunks(`${cleanNo}_${effectiveSlotKey}`)) ||
-      (await fetchAudioFromFirestoreChunks(`global_${effectiveSlotKey}`));
-    if (fetched && fetched.dataUrl) {
-      await saveAudioToIndexedDB(schedule.id, effectiveSlotKey, fetched.dataUrl, fetched.updatedAt);
-      await saveAudioToIndexedDB(cleanNo, effectiveSlotKey, fetched.dataUrl, fetched.updatedAt);
-      applyAudioUrlToSchedule(schedule, normSlot, fetched.dataUrl, lang);
-      notifySubscribers();
-      return fetched.dataUrl;
+  const metaMap = await refreshAudioMetaCache();
+  for (const candidateKey of candidateKeys) {
+    const entry = metaMap.get(candidateKey);
+    if (entry) {
+      const targetKey = entry.aliasFor && metaMap.has(entry.aliasFor) ? entry.aliasFor : entry.key;
+      const targetMeta = metaMap.get(targetKey) || entry;
+      const streamUrl = buildAudioStreamUrl(targetKey, targetMeta.updatedAt);
+      applyAudioUrlToSchedule(schedule, normSlot, streamUrl, lang);
+      return streamUrl;
     }
-  } catch (err) {
-    console.warn('Could not fetch audio from MongoDB:', err);
   }
 
   return null;
@@ -1064,25 +875,22 @@ export async function saveScheduleCustomAudioAlert(
   scheduleId: string,
   alert: CustomAudioAlert,
   whooshTrainNo?: string,
-  lang: AudioLanguage = 'id',
+  _lang: AudioLanguage = 'id',
   onProgress?: (percent: number, stepText: string) => void
 ): Promise<FeederSchedule | null> {
   const targetSchedule = inMemorySchedules.find((s) => s.id === scheduleId);
-  const trainNo = whooshTrainNo || targetSchedule?.whooshTrainNo || '';
-  const cleanNo = trainNo.replace(/[^a-zA-Z0-9]/g, '_');
   const now = new Date().toISOString();
 
-  onProgress?.(10, 'Menyimpan audio ke memori browser lokal...');
+  onProgress?.(20, 'Mengunggah audio kustom ke MongoDB Atlas...');
 
-  // 1. Save audio to IndexedDB and MongoDB Atlas
-  if (alert.audioUrl) {
-    await saveAudioToIndexedDB(scheduleId, `custom_${alert.id}`, alert.audioUrl);
-    if (cleanNo) {
-      await saveAudioToIndexedDB(cleanNo, `custom_${alert.id}`, alert.audioUrl);
-    }
-    await uploadAudioToMongo(
+  let resolvedAudioUrl = alert.audioUrl;
+  let resolvedAudioEnUrl = alert.audioEnUrl;
+
+  if (alert.audioUrl && isDataUrl(alert.audioUrl)) {
+    const key = `${scheduleId}_custom_${alert.id}`;
+    const res = await uploadAudioToMongo(
       {
-        key: `${scheduleId}_custom_${alert.id}`,
+        key,
         scheduleId,
         slot: `custom_${alert.id}`,
         lang: 'id',
@@ -1091,15 +899,17 @@ export async function saveScheduleCustomAudioAlert(
       },
       onProgress
     );
+    resolvedAudioUrl = res?.streamUrl || buildAudioStreamUrl(key, res?.updatedAt || now);
+  } else if (alert.audioUrl === undefined && !alert.audioFileName) {
+    // Delete ID audio if explicitly cleared
+    await deleteAudioFromFirestoreChunks(`${scheduleId}_custom_${alert.id}`).catch(() => {});
   }
-  if (alert.audioEnUrl) {
-    await saveAudioToIndexedDB(scheduleId, `custom_${alert.id}_en`, alert.audioEnUrl);
-    if (cleanNo) {
-      await saveAudioToIndexedDB(cleanNo, `custom_${alert.id}_en`, alert.audioEnUrl);
-    }
-    await uploadAudioToMongo(
+
+  if (alert.audioEnUrl && isDataUrl(alert.audioEnUrl)) {
+    const key = `${scheduleId}_custom_${alert.id}_en`;
+    const res = await uploadAudioToMongo(
       {
-        key: `${scheduleId}_custom_${alert.id}_en`,
+        key,
         scheduleId,
         slot: `custom_${alert.id}_en`,
         lang: 'en',
@@ -1108,16 +918,21 @@ export async function saveScheduleCustomAudioAlert(
       },
       onProgress
     );
+    resolvedAudioEnUrl = res?.streamUrl || buildAudioStreamUrl(key, res?.updatedAt || now);
+  } else if (alert.audioEnUrl === undefined && !alert.audioEnFileName) {
+    // Delete EN audio if explicitly cleared
+    await deleteAudioFromFirestoreChunks(`${scheduleId}_custom_${alert.id}_en`).catch(() => {});
   }
 
   onProgress?.(92, 'Memperbarui pemicu audio jadwal kereta...');
 
-  // 2. Prepare updated custom alerts array
   const currentAlerts = targetSchedule?.customAudioAlerts ? [...targetSchedule.customAudioAlerts] : [];
   const existingIdx = currentAlerts.findIndex((a) => a.id === alert.id);
 
   const newAlertRecord: CustomAudioAlert = {
     ...alert,
+    audioUrl: resolvedAudioUrl,
+    audioEnUrl: resolvedAudioEnUrl,
     enabled: alert.enabled !== false,
     createdAt: alert.createdAt || now,
   };
@@ -1128,9 +943,8 @@ export async function saveScheduleCustomAudioAlert(
     currentAlerts.push(newAlertRecord);
   }
 
-  // 3. Update in-memory schedule immediately
   let updatedSchedule: FeederSchedule | null = null;
-  const idx = inMemorySchedules.findIndex((s) => s.id === scheduleId);
+  const idx = inMemorySchedules.findIndex((s) => s.id === scheduleId || (whooshTrainNo && s.whooshTrainNo === whooshTrainNo));
   if (idx !== -1) {
     inMemorySchedules[idx] = {
       ...inMemorySchedules[idx],
@@ -1141,7 +955,6 @@ export async function saveScheduleCustomAudioAlert(
   }
   notifySubscribers();
 
-  // 4. Update schedules document in MongoDB Atlas (strip bulky base64 URLs; audio lives in audio_files)
   try {
     const lightweightAlerts = currentAlerts.map(({ audioUrl: _a, audioEnUrl: _b, ...rest }) => ({
       ...rest,
@@ -1170,25 +983,13 @@ export async function saveScheduleCustomAudioAlert(
 export async function deleteScheduleCustomAudioAlert(
   scheduleId: string,
   alertId: string,
-  whooshTrainNo?: string
+  _whooshTrainNo?: string
 ): Promise<FeederSchedule | null> {
   const targetSchedule = inMemorySchedules.find((s) => s.id === scheduleId);
-  const trainNo = whooshTrainNo || targetSchedule?.whooshTrainNo || '';
-  const cleanNo = trainNo.replace(/[^a-zA-Z0-9]/g, '_');
   const now = new Date().toISOString();
 
-  // 1. Delete from IndexedDB
-  await deleteAudioFromIndexedDB(scheduleId, `custom_${alertId}`);
-  await deleteAudioFromIndexedDB(scheduleId, `custom_${alertId}_en`);
-  if (cleanNo) {
-    await deleteAudioFromIndexedDB(cleanNo, `custom_${alertId}`);
-    await deleteAudioFromIndexedDB(cleanNo, `custom_${alertId}_en`);
-  }
-
-  // 2. Remove from customAudioAlerts array
   const currentAlerts = (targetSchedule?.customAudioAlerts || []).filter((a) => a.id !== alertId);
 
-  // 3. Update in-memory
   let updatedSchedule: FeederSchedule | null = null;
   const idx = inMemorySchedules.findIndex((s) => s.id === scheduleId);
   if (idx !== -1) {
@@ -1201,7 +1002,6 @@ export async function deleteScheduleCustomAudioAlert(
   }
   notifySubscribers();
 
-  // 4. Delete from MongoDB Atlas
   try {
     await deleteAudioFromFirestoreChunks(`${scheduleId}_custom_${alertId}`);
     await deleteAudioFromFirestoreChunks(`${scheduleId}_custom_${alertId}_en`);
@@ -1209,13 +1009,17 @@ export async function deleteScheduleCustomAudioAlert(
     console.warn('MongoDB delete audio error:', e);
   }
 
-  // 5. Update schedules document in MongoDB
   try {
+    const lightweightAlerts = currentAlerts.map(({ audioUrl: _a, audioEnUrl: _b, ...rest }) => ({
+      ...rest,
+      audioUrl: '',
+      audioEnUrl: '',
+    }));
     await fetch(`/api/schedules/${encodeURIComponent(scheduleId)}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        customAudioAlerts: currentAlerts,
+        customAudioAlerts: lightweightAlerts,
         updatedAt: now,
       }),
     });
@@ -1231,7 +1035,7 @@ export async function deleteScheduleCustomAudioAlert(
  */
 export async function applyCustomAlertToAllSchedules(
   alertTemplate: Omit<CustomAudioAlert, 'id'>,
-  audioDataUrl: string,
+  audioDataUrlOrStreamUrl: string,
   lang: AudioLanguage = 'id',
   onProgress?: (percent: number, stepText: string) => void
 ): Promise<void> {
@@ -1240,22 +1044,24 @@ export async function applyCustomAlertToAllSchedules(
   const slotKey = lang === 'en' ? `custom_${alertId}_en` : `custom_${alertId}`;
   const globalAudioKey = `global_${slotKey}`;
 
-  // 1. Upload audio ONCE globally to MongoDB Atlas
-  await uploadAudioToMongo(
-    {
-      key: globalAudioKey,
-      scheduleId: 'global',
-      slot: slotKey,
-      lang,
-      fileName: `${alertTemplate.offsetMinutes}m_sebelum_${alertTemplate.relativeTo}.mp3`,
-      dataUrl: audioDataUrl,
-    },
-    onProgress
-  );
+  let resolvedStreamUrl = audioDataUrlOrStreamUrl;
+  if (isDataUrl(audioDataUrlOrStreamUrl)) {
+    const uploadRes = await uploadAudioToMongo(
+      {
+        key: globalAudioKey,
+        scheduleId: 'global',
+        slot: slotKey,
+        lang,
+        fileName: `${alertTemplate.offsetMinutes}m_sebelum_${alertTemplate.relativeTo}.mp3`,
+        dataUrl: audioDataUrlOrStreamUrl,
+      },
+      onProgress
+    );
+    resolvedStreamUrl = uploadRes?.streamUrl || buildAudioStreamUrl(globalAudioKey, uploadRes?.updatedAt || now);
+  }
 
   onProgress?.(90, 'Menyinkronkan ke 31 jadwal KA Feeder di MongoDB Atlas...');
 
-  // 2. Save locally and update each schedule in memory and MongoDB
   for (const s of inMemorySchedules) {
     const alerts = s.customAudioAlerts ? [...s.customAudioAlerts] : [];
     const cleanNo = s.whooshTrainNo.replace(/[^a-zA-Z0-9]/g, '_');
@@ -1265,9 +1071,9 @@ export async function applyCustomAlertToAllSchedules(
     const alertItem: CustomAudioAlert = {
       ...alertTemplate,
       id: alertId,
-      audioUrl: lang === 'en' ? (prevAlert?.audioUrl || undefined) : audioDataUrl,
+      audioUrl: lang === 'en' ? (prevAlert?.audioUrl || undefined) : resolvedStreamUrl,
       audioFileName: lang === 'en' ? prevAlert?.audioFileName : `${cleanNo}_${alertTemplate.offsetMinutes}m_sebelum_${alertTemplate.relativeTo}.mp3`,
-      audioEnUrl: lang === 'en' ? audioDataUrl : prevAlert?.audioEnUrl,
+      audioEnUrl: lang === 'en' ? resolvedStreamUrl : prevAlert?.audioEnUrl,
       audioEnFileName: lang === 'en' ? `${cleanNo}_${alertTemplate.offsetMinutes}m_sebelum_${alertTemplate.relativeTo}_en.mp3` : prevAlert?.audioEnFileName,
       enabled: true,
       createdAt: prevAlert?.createdAt || now,
@@ -1282,29 +1088,27 @@ export async function applyCustomAlertToAllSchedules(
     s.customAudioAlerts = alerts;
     s.updatedAt = now;
 
-    // Save to IndexedDB
-    saveAudioToIndexedDB(s.id, slotKey, audioDataUrl).catch(() => {});
-    if (cleanNo) {
-      saveAudioToIndexedDB(cleanNo, slotKey, audioDataUrl).catch(() => {});
-    }
-
-    // Save alias in MongoDB
     uploadAudioToMongo({
       key: `${s.id}_${slotKey}`,
       scheduleId: s.id,
       slot: slotKey,
       lang,
-      fileName: alertItem.audioFileName,
+      fileName: lang === 'en' ? alertItem.audioEnFileName : alertItem.audioFileName,
       dataUrl: '',
       aliasFor: globalAudioKey,
     }).catch(() => {});
 
-    // Update schedule
+    const lightweightAlerts = alerts.map(({ audioUrl: _a, audioEnUrl: _b, ...rest }) => ({
+      ...rest,
+      audioUrl: '',
+      audioEnUrl: '',
+    }));
+
     fetch(`/api/schedules/${encodeURIComponent(s.id)}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        customAudioAlerts: alerts,
+        customAudioAlerts: lightweightAlerts,
         updatedAt: now,
       }),
     }).catch(() => {});
@@ -1322,23 +1126,7 @@ export function subscribeAppSettings(
   onError?: (err: Error) => void
 ): () => void {
   settingsSubscribers.add(onData);
-
-  // Send current cached value immediately
   onData({ ...inMemorySettings });
-
-  // Warm up universal audio from IndexedDB in parallel
-  getAudioFromIndexedDB('universal', 'universal_pre_open').then((cachedId) => {
-    if (cachedId && !inMemorySettings.universalPreOpenUrl) {
-      inMemorySettings.universalPreOpenUrl = cachedId;
-      notifySettingsSubscribers();
-    }
-  });
-  getAudioFromIndexedDB('universal', 'universal_pre_open_en').then((cachedEn) => {
-    if (cachedEn && !inMemorySettings.universalPreOpenEnUrl) {
-      inMemorySettings.universalPreOpenEnUrl = cachedEn;
-      notifySettingsSubscribers();
-    }
-  });
 
   let isMounted = true;
 
@@ -1349,41 +1137,12 @@ export function subscribeAppSettings(
       const data = await res.json();
       if (!isMounted) return;
 
-      let urlId = data.universalPreOpenUrl || inMemorySettings.universalPreOpenUrl || '';
-      let urlEn = data.universalPreOpenEnUrl || inMemorySettings.universalPreOpenEnUrl || '';
-
-      if (!urlId && data.universalPreOpenFileName) {
-        const cached = await getAudioFromIndexedDB('universal', 'universal_pre_open');
-        if (cached) {
-          urlId = cached;
-        } else {
-          const fetched = await fetchAudioFromFirestoreChunks('universal_pre_open');
-          if (fetched && fetched.dataUrl) {
-            await saveAudioToIndexedDB('universal', 'universal_pre_open', fetched.dataUrl, fetched.updatedAt);
-            urlId = fetched.dataUrl;
-          }
-        }
-      }
-
-      if (!urlEn && data.universalPreOpenEnFileName) {
-        const cached = await getAudioFromIndexedDB('universal', 'universal_pre_open_en');
-        if (cached) {
-          urlEn = cached;
-        } else {
-          const fetched = await fetchAudioFromFirestoreChunks('universal_pre_open_en');
-          if (fetched && fetched.dataUrl) {
-            await saveAudioToIndexedDB('universal', 'universal_pre_open_en', fetched.dataUrl, fetched.updatedAt);
-            urlEn = fetched.dataUrl;
-          }
-        }
-      }
-
       inMemorySettings = {
         gateAnimationEnabled: data.gateAnimationEnabled === true,
-        universalPreOpenUrl: urlId,
-        universalPreOpenFileName: data.universalPreOpenFileName,
-        universalPreOpenEnUrl: urlEn,
-        universalPreOpenEnFileName: data.universalPreOpenEnFileName,
+        universalPreOpenUrl: data.universalPreOpenUrl || '',
+        universalPreOpenFileName: data.universalPreOpenFileName || undefined,
+        universalPreOpenEnUrl: data.universalPreOpenEnUrl || '',
+        universalPreOpenEnFileName: data.universalPreOpenEnFileName || undefined,
         updatedAt: data.updatedAt,
         updatedBy: data.updatedBy,
       };
@@ -1437,7 +1196,7 @@ export async function updateAppSetting(updates: Partial<AppSettings>): Promise<v
  * Saves universal audio for "2 Menit Sebelum Gate In Dibuka" (Prioritas Boarding) to MongoDB Atlas.
  */
 export async function saveUniversalPreOpenAudio(
-  audioBase64OrDataUrl: string,
+  audioBase64OrStreamUrl: string,
   fileName: string,
   lang: AudioLanguage = 'id',
   onProgress?: (percent: number, stepText: string) => void
@@ -1446,56 +1205,36 @@ export async function saveUniversalPreOpenAudio(
   const isEn = lang === 'en';
   const effectiveKey = isEn ? 'universal_pre_open_en' : 'universal_pre_open';
 
-  onProgress?.(10, 'Menyimpan audio ke memori browser lokal...');
+  let resolvedStreamUrl = audioBase64OrStreamUrl;
 
-  // 1. Save to IndexedDB immediately
-  await saveAudioToIndexedDB('universal', effectiveKey, audioBase64OrDataUrl);
-
-  onProgress?.(25, 'Memperbarui cache pengaturan stasiun...');
-
-  // 2. Save in-memory settings
-  if (isEn) {
-    inMemorySettings.universalPreOpenEnUrl = audioBase64OrDataUrl;
-    inMemorySettings.universalPreOpenEnFileName = fileName;
-  } else {
-    inMemorySettings.universalPreOpenUrl = audioBase64OrDataUrl;
-    inMemorySettings.universalPreOpenFileName = fileName;
-  }
-  inMemorySettings.updatedAt = now;
-  notifySettingsSubscribers();
-
-  // 3. Update all in-memory schedules so per-schedule views also immediately reflect this universal audio
-  inMemorySchedules = inMemorySchedules.map((s) => ({
-    ...s,
-    ...(isEn
-      ? { audioPreOpenEnUrl: audioBase64OrDataUrl, audioPreOpenEnFileName: fileName }
-      : { audioPreOpenUrl: audioBase64OrDataUrl, audioPreOpenFileName: fileName }),
-    updatedAt: now,
-  }));
-  notifySubscribers();
-
-  onProgress?.(35, 'Mengunggah audio ke MongoDB Atlas Cloud...');
-
-  // 4. Save to MongoDB Atlas /api/audio
-  try {
-    await uploadAudioToMongo(
+  if (isDataUrl(audioBase64OrStreamUrl)) {
+    onProgress?.(25, 'Mengunggah audio universal ke MongoDB Atlas Cloud...');
+    const uploadRes = await uploadAudioToMongo(
       {
         key: effectiveKey,
         scheduleId: 'universal',
         slot: effectiveKey,
         lang,
         fileName,
-        dataUrl: audioBase64OrDataUrl,
+        dataUrl: audioBase64OrStreamUrl,
       },
       onProgress
     );
-  } catch (err) {
-    console.warn('Could not save universal audio to MongoDB:', err);
+    resolvedStreamUrl = uploadRes?.streamUrl || buildAudioStreamUrl(effectiveKey, uploadRes?.updatedAt || now);
   }
+
+  if (isEn) {
+    inMemorySettings.universalPreOpenEnUrl = resolvedStreamUrl;
+    inMemorySettings.universalPreOpenEnFileName = fileName;
+  } else {
+    inMemorySettings.universalPreOpenUrl = resolvedStreamUrl;
+    inMemorySettings.universalPreOpenFileName = fileName;
+  }
+  inMemorySettings.updatedAt = now;
+  notifySettingsSubscribers();
 
   onProgress?.(90, 'Memperbarui konfigurasi universal stasiun di MongoDB...');
 
-  // 5. Update AppSettings in MongoDB (metadata only; audio payload lives in audio_files)
   try {
     await fetch('/api/settings', {
       method: 'PUT',
@@ -1528,10 +1267,6 @@ export async function deleteUniversalPreOpenAudio(lang: AudioLanguage = 'id'): P
   const isEn = lang === 'en';
   const effectiveKey = isEn ? 'universal_pre_open_en' : 'universal_pre_open';
 
-  // 1. Delete from IndexedDB
-  await deleteAudioFromIndexedDB('universal', effectiveKey);
-
-  // 2. Delete in-memory settings
   if (isEn) {
     inMemorySettings.universalPreOpenEnUrl = '';
     inMemorySettings.universalPreOpenEnFileName = undefined;
@@ -1542,18 +1277,8 @@ export async function deleteUniversalPreOpenAudio(lang: AudioLanguage = 'id'): P
   inMemorySettings.updatedAt = now;
   notifySettingsSubscribers();
 
-  // 3. Clear from in-memory schedules
-  inMemorySchedules = inMemorySchedules.map((s) => ({
-    ...s,
-    ...(isEn
-      ? { audioPreOpenEnUrl: '', audioPreOpenEnFileName: undefined }
-      : { audioPreOpenUrl: '', audioPreOpenFileName: undefined }),
-    updatedAt: now,
-  }));
-  notifySubscribers();
-
-  // 4. Delete from MongoDB Atlas
   try {
+    audioMetaFetchedAt = 0;
     await fetch(`/api/audio/${encodeURIComponent(effectiveKey)}`, {
       method: 'DELETE',
     });
@@ -1561,7 +1286,6 @@ export async function deleteUniversalPreOpenAudio(lang: AudioLanguage = 'id'): P
     console.warn('Could not delete universal audio from MongoDB:', err);
   }
 
-  // 5. Update settings document
   try {
     await fetch('/api/settings', {
       method: 'PUT',

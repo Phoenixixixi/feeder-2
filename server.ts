@@ -107,59 +107,169 @@ app.get('/api/health', async (req, res) => {
   }
 });
 
-// GET all schedules
+function isLargeBase64OrDataUrl(val: unknown): boolean {
+  return typeof val === 'string' && (val.startsWith('data:') || val.length > 4096);
+}
+
+function buildAudioStreamUrl(key: string, updatedAt?: string): string {
+  const version = updatedAt ? `?v=${encodeURIComponent(updatedAt)}` : '';
+  return `/api/audio/stream/${encodeURIComponent(key)}${version}`;
+}
+
+function sanitizeAudioField(val: unknown): string {
+  if (typeof val !== 'string') return '';
+  if (isLargeBase64OrDataUrl(val)) return '';
+  return val;
+}
+
+function sanitizeScheduleWritePayload(updates: Record<string, any>): Record<string, any> {
+  const cleanUpdates = { ...updates };
+  delete cleanUpdates._id;
+
+  const urlFields = [
+    'audioUrl',
+    'audioPreOpenUrl',
+    'audioGateOpenUrl',
+    'audioClosingUrl',
+    'audioEnUrl',
+    'audioPreOpenEnUrl',
+    'audioGateOpenEnUrl',
+    'audioClosingEnUrl',
+  ];
+
+  for (const field of urlFields) {
+    if (field in cleanUpdates) {
+      cleanUpdates[field] = sanitizeAudioField(cleanUpdates[field]);
+    }
+  }
+
+  if (Array.isArray(cleanUpdates.customAudioAlerts)) {
+    cleanUpdates.customAudioAlerts = cleanUpdates.customAudioAlerts.map((ca: any) => ({
+      ...ca,
+      audioUrl: sanitizeAudioField(ca?.audioUrl),
+      audioEnUrl: sanitizeAudioField(ca?.audioEnUrl),
+    }));
+  }
+
+  return cleanUpdates;
+}
+
+async function resolveAudioMetaMap(database: any): Promise<Map<string, { key: string; fileName?: string; updatedAt?: string; aliasFor?: string | null }>> {
+  const audioColl = database.collection('audio_files');
+  const records = await audioColl
+    .find({}, { projection: { _id: 1, key: 1, fileName: 1, aliasFor: 1, updatedAt: 1 } })
+    .toArray();
+
+  const rawMap = new Map<string, any>();
+  for (const rec of records) {
+    const k = rec.key || rec._id;
+    if (k) rawMap.set(k, rec);
+  }
+
+  const resolvedMap = new Map<string, { key: string; fileName?: string; updatedAt?: string; aliasFor?: string | null }>();
+  for (const [k, rec] of rawMap.entries()) {
+    const target = rec.aliasFor && rawMap.has(rec.aliasFor) ? rawMap.get(rec.aliasFor) : rec;
+    resolvedMap.set(k, {
+      key: target.key || target._id || k,
+      fileName: rec.fileName || target.fileName,
+      updatedAt: target.updatedAt || rec.updatedAt,
+      aliasFor: rec.aliasFor || null,
+    });
+  }
+  return resolvedMap;
+}
+
+// GET all schedules (lightweight metadata + /api/audio/stream/... links, zero base64 payload)
 app.get('/api/schedules', async (req, res) => {
   try {
     const database = await getDb();
     const schedulesColl = database.collection('schedules');
-    // Fetch lightweight schedule documents (exclude bulky base64 audio fields at DB level)
-    // Full audio data is fetched on-demand from /api/audio/:key and cached in IndexedDB
-    const items = await schedulesColl
-      .find(
-        {},
-        {
-          projection: {
-            audioPreOpenUrl: 0,
-            audioGateOpenUrl: 0,
-            audioClosingUrl: 0,
-            audioUrl: 0,
-            audioPreOpenEnUrl: 0,
-            audioGateOpenEnUrl: 0,
-            audioClosingEnUrl: 0,
-            audioEnUrl: 0,
-            'customAudioAlerts.audioUrl': 0,
-            'customAudioAlerts.audioEnUrl': 0,
-          },
-        }
-      )
-      .toArray();
+    const [items, audioMetaMap] = await Promise.all([
+      schedulesColl
+        .find(
+          {},
+          {
+            projection: {
+              audioPreOpenUrl: 0,
+              audioGateOpenUrl: 0,
+              audioClosingUrl: 0,
+              audioUrl: 0,
+              audioPreOpenEnUrl: 0,
+              audioGateOpenEnUrl: 0,
+              audioClosingEnUrl: 0,
+              audioEnUrl: 0,
+              'customAudioAlerts.audioUrl': 0,
+              'customAudioAlerts.audioEnUrl': 0,
+            },
+          }
+        )
+        .toArray(),
+      resolveAudioMetaMap(database),
+    ]);
 
-    // Sort cleanly in Node.js JavaScript (31 items, 0ms, zero memory limit)
+    // Sort cleanly in Node.js JavaScript
     items.sort((a: any, b: any) => (a.tripIndex ?? 0) - (b.tripIndex ?? 0));
 
-    // Map _id to id and ensure lightweight payload (< 50KB)
-    // Full audio data is securely fetched on-demand from /api/audio/:key and cached in IndexedDB
+    const resolveStreamUrl = (candidateKeys: string[]): { url: string; fileName?: string } => {
+      for (const k of candidateKeys) {
+        const meta = audioMetaMap.get(k);
+        if (meta) {
+          return {
+            url: buildAudioStreamUrl(meta.key, meta.updatedAt),
+            fileName: meta.fileName,
+          };
+        }
+      }
+      return { url: '' };
+    };
+
     const sanitized = items.map((item: any) => {
       const { _id, ...rest } = item;
-      const cleanDoc = { ...rest, id: _id };
+      const cleanDoc: any = { ...rest, id: _id };
+      const cleanNo = String(cleanDoc.whooshTrainNo || '').replace(/[^a-zA-Z0-9]/g, '_');
 
-      const stripIfHuge = (url: any) => (typeof url === 'string' && url.length > 50000 ? '' : url);
+      const preOpenId = resolveStreamUrl([`${cleanDoc.id}_pre_open`, `${cleanNo}_pre_open`]);
+      const gateOpenId = resolveStreamUrl([`${cleanDoc.id}_gate_open`, `${cleanNo}_gate_open`]);
+      const closingId = resolveStreamUrl([`${cleanDoc.id}_closing`, `${cleanNo}_closing`, `${cleanDoc.id}_default`, `${cleanNo}_default`]);
 
-      cleanDoc.audioPreOpenUrl = stripIfHuge(cleanDoc.audioPreOpenUrl);
-      cleanDoc.audioGateOpenUrl = stripIfHuge(cleanDoc.audioGateOpenUrl);
-      cleanDoc.audioClosingUrl = stripIfHuge(cleanDoc.audioClosingUrl);
-      cleanDoc.audioUrl = stripIfHuge(cleanDoc.audioUrl);
-      cleanDoc.audioPreOpenEnUrl = stripIfHuge(cleanDoc.audioPreOpenEnUrl);
-      cleanDoc.audioGateOpenEnUrl = stripIfHuge(cleanDoc.audioGateOpenEnUrl);
-      cleanDoc.audioClosingEnUrl = stripIfHuge(cleanDoc.audioClosingEnUrl);
-      cleanDoc.audioEnUrl = stripIfHuge(cleanDoc.audioEnUrl);
+      const preOpenEn = resolveStreamUrl([`${cleanDoc.id}_pre_open_en`, `${cleanNo}_pre_open_en`]);
+      const gateOpenEn = resolveStreamUrl([`${cleanDoc.id}_gate_open_en`, `${cleanNo}_gate_open_en`]);
+      const closingEn = resolveStreamUrl([`${cleanDoc.id}_closing_en`, `${cleanNo}_closing_en`, `${cleanDoc.id}_default_en`, `${cleanNo}_default_en`]);
+
+      cleanDoc.audioPreOpenUrl = preOpenId.url;
+      cleanDoc.audioPreOpenFileName = cleanDoc.audioPreOpenFileName || preOpenId.fileName || undefined;
+      cleanDoc.audioGateOpenUrl = gateOpenId.url;
+      cleanDoc.audioGateOpenFileName = cleanDoc.audioGateOpenFileName || gateOpenId.fileName || undefined;
+      cleanDoc.audioClosingUrl = closingId.url;
+      cleanDoc.audioClosingFileName = cleanDoc.audioClosingFileName || closingId.fileName || undefined;
+      cleanDoc.audioUrl = closingId.url;
+
+      cleanDoc.audioPreOpenEnUrl = preOpenEn.url;
+      cleanDoc.audioPreOpenEnFileName = cleanDoc.audioPreOpenEnFileName || preOpenEn.fileName || undefined;
+      cleanDoc.audioGateOpenEnUrl = gateOpenEn.url;
+      cleanDoc.audioGateOpenEnFileName = cleanDoc.audioGateOpenEnFileName || gateOpenEn.fileName || undefined;
+      cleanDoc.audioClosingEnUrl = closingEn.url;
+      cleanDoc.audioClosingEnFileName = cleanDoc.audioClosingEnFileName || closingEn.fileName || undefined;
+      cleanDoc.audioEnUrl = closingEn.url;
 
       if (Array.isArray(cleanDoc.customAudioAlerts)) {
-        cleanDoc.customAudioAlerts = cleanDoc.customAudioAlerts.map((ca: any) => ({
-          ...ca,
-          audioUrl: stripIfHuge(ca.audioUrl),
-          audioEnUrl: stripIfHuge(ca.audioEnUrl),
-        }));
+        cleanDoc.customAudioAlerts = cleanDoc.customAudioAlerts.map((ca: any) => {
+          const customId = resolveStreamUrl([
+            `${cleanDoc.id}_custom_${ca.id}`,
+            `${cleanNo}_custom_${ca.id}`,
+            `global_custom_${ca.id}`,
+          ]);
+          const customEn = resolveStreamUrl([
+            `${cleanDoc.id}_custom_${ca.id}_en`,
+            `${cleanNo}_custom_${ca.id}_en`,
+            `global_custom_${ca.id}_en`,
+          ]);
+          return {
+            ...ca,
+            audioUrl: customId.url,
+            audioEnUrl: customEn.url,
+          };
+        });
       }
 
       return cleanDoc;
@@ -176,12 +286,11 @@ app.get('/api/schedules', async (req, res) => {
 app.put('/api/schedules/:id', async (req, res) => {
   try {
     const { id } = req.params;
-    const updates = req.body;
+    const updates = req.body || {};
     const database = await getDb();
     const schedulesColl = database.collection('schedules');
 
-    const cleanUpdates = { ...updates };
-    delete cleanUpdates._id;
+    const cleanUpdates = sanitizeScheduleWritePayload(updates);
     cleanUpdates.id = id;
     cleanUpdates.updatedAt = new Date().toISOString();
 
@@ -191,7 +300,23 @@ app.put('/api/schedules/:id', async (req, res) => {
       { upsert: true }
     );
 
-    const updated = await schedulesColl.findOne({ _id: id });
+    const updated = await schedulesColl.findOne(
+      { _id: id },
+      {
+        projection: {
+          audioPreOpenUrl: 0,
+          audioGateOpenUrl: 0,
+          audioClosingUrl: 0,
+          audioUrl: 0,
+          audioPreOpenEnUrl: 0,
+          audioGateOpenEnUrl: 0,
+          audioClosingEnUrl: 0,
+          audioEnUrl: 0,
+          'customAudioAlerts.audioUrl': 0,
+          'customAudioAlerts.audioEnUrl': 0,
+        },
+      }
+    );
     if (updated) {
       const { _id, ...rest } = updated;
       res.json({ id: _id, ...rest });
@@ -227,6 +352,7 @@ app.post('/api/schedules/clear-audios', async (req, res) => {
     const database = await getDb();
     const schedulesColl = database.collection('schedules');
     const audioColl = database.collection('audio_files');
+    const settingsColl = database.collection('settings');
 
     await schedulesColl.updateMany(
       {},
@@ -254,7 +380,21 @@ app.post('/api/schedules/clear-audios', async (req, res) => {
       }
     );
 
+    await settingsColl.updateOne(
+      { _id: 'pids_config' },
+      {
+        $set: {
+          universalPreOpenUrl: '',
+          universalPreOpenFileName: null,
+          universalPreOpenEnUrl: '',
+          universalPreOpenEnFileName: null,
+          updatedAt: new Date().toISOString(),
+        },
+      }
+    );
+
     await audioColl.deleteMany({});
+    clearServerAudioCache();
     res.json({ success: true, message: 'All schedule audios cleared' });
   } catch (err: any) {
     res.status(500).json({ error: 'Failed to clear audios: ' + err.message });
@@ -282,23 +422,65 @@ app.post('/api/schedules/reset', async (req, res) => {
   }
 });
 
-// GET settings
+// GET settings (lightweight, strips legacy base64 and resolves universal audio stream URLs)
 app.get('/api/settings', async (req, res) => {
   try {
     const database = await getDb();
     const settingsColl = database.collection('settings');
-    const settings = await settingsColl.findOne({ _id: 'pids_config' });
+    const audioColl = database.collection('audio_files');
+
+    const [settings, universalDocs] = await Promise.all([
+      settingsColl.findOne({ _id: 'pids_config' }),
+      audioColl
+        .find(
+          { _id: { $in: ['universal_pre_open', 'universal_pre_open_en'] } },
+          { projection: { _id: 1, key: 1, fileName: 1, updatedAt: 1 } }
+        )
+        .toArray(),
+    ]);
+
+    const universalIdDoc = universalDocs.find((d: any) => d._id === 'universal_pre_open');
+    const universalEnDoc = universalDocs.find((d: any) => d._id === 'universal_pre_open_en');
+
+    // Auto-clean legacy huge base64 strings from settings doc if found
+    if (settings && (isLargeBase64OrDataUrl(settings.universalPreOpenUrl) || isLargeBase64OrDataUrl(settings.universalPreOpenEnUrl))) {
+      await settingsColl
+        .updateOne(
+          { _id: 'pids_config' },
+          {
+            $set: {
+              ...(isLargeBase64OrDataUrl(settings.universalPreOpenUrl) ? { universalPreOpenUrl: '' } : {}),
+              ...(isLargeBase64OrDataUrl(settings.universalPreOpenEnUrl) ? { universalPreOpenEnUrl: '' } : {}),
+            },
+          }
+        )
+        .catch(() => {});
+    }
 
     if (settings) {
       const { _id, ...rest } = settings;
-      res.json(rest);
+      res.json({
+        ...rest,
+        universalPreOpenUrl: universalIdDoc
+          ? buildAudioStreamUrl('universal_pre_open', universalIdDoc.updatedAt)
+          : '',
+        universalPreOpenFileName: rest.universalPreOpenFileName || universalIdDoc?.fileName || null,
+        universalPreOpenEnUrl: universalEnDoc
+          ? buildAudioStreamUrl('universal_pre_open_en', universalEnDoc.updatedAt)
+          : '',
+        universalPreOpenEnFileName: rest.universalPreOpenEnFileName || universalEnDoc?.fileName || null,
+      });
     } else {
       res.json({
         gateAnimationEnabled: false,
-        universalPreOpenUrl: '',
-        universalPreOpenFileName: null,
-        universalPreOpenEnUrl: '',
-        universalPreOpenEnFileName: null,
+        universalPreOpenUrl: universalIdDoc
+          ? buildAudioStreamUrl('universal_pre_open', universalIdDoc.updatedAt)
+          : '',
+        universalPreOpenFileName: universalIdDoc?.fileName || null,
+        universalPreOpenEnUrl: universalEnDoc
+          ? buildAudioStreamUrl('universal_pre_open_en', universalEnDoc.updatedAt)
+          : '',
+        universalPreOpenEnFileName: universalEnDoc?.fileName || null,
       });
     }
   } catch (err: any) {
@@ -309,12 +491,18 @@ app.get('/api/settings', async (req, res) => {
 // UPDATE settings
 app.put('/api/settings', async (req, res) => {
   try {
-    const updates = req.body;
+    const updates = req.body || {};
     const database = await getDb();
     const settingsColl = database.collection('settings');
 
-    const clean = { ...updates };
+    const clean: any = { ...updates };
     delete clean._id;
+    if ('universalPreOpenUrl' in clean) {
+      clean.universalPreOpenUrl = sanitizeAudioField(clean.universalPreOpenUrl);
+    }
+    if ('universalPreOpenEnUrl' in clean) {
+      clean.universalPreOpenEnUrl = sanitizeAudioField(clean.universalPreOpenEnUrl);
+    }
     clean.updatedAt = new Date().toISOString();
 
     await settingsColl.updateOne(
@@ -338,6 +526,9 @@ app.post('/api/audio', async (req, res) => {
     if (!key) {
       return res.status(400).json({ error: 'Audio key is required' });
     }
+    if (!aliasFor && (!dataUrl || typeof dataUrl !== 'string' || !dataUrl.startsWith('data:'))) {
+      return res.status(400).json({ error: 'Valid audio data URL is required' });
+    }
 
     const database = await getDb();
     const audioColl = database.collection('audio_files');
@@ -350,17 +541,20 @@ app.post('/api/audio', async (req, res) => {
       slot: slot || '',
       lang: lang || 'id',
       fileName: fileName || '',
-      dataUrl: dataUrl || '',
+      dataUrl: aliasFor ? '' : dataUrl,
       aliasFor: aliasFor || null,
       updatedAt: now,
     };
 
     await audioColl.updateOne({ _id: key }, { $set: record }, { upsert: true });
+    evictServerAudioCache(key);
+    if (aliasFor) evictServerAudioCache(aliasFor);
 
     res.json({
       success: true,
       key,
       fileName,
+      streamUrl: buildAudioStreamUrl(aliasFor || key, now),
       size: dataUrl ? dataUrl.length : 0,
       updatedAt: now,
     });
@@ -370,35 +564,204 @@ app.post('/api/audio', async (req, res) => {
   }
 });
 
-// GET audio by key
+// Bounded server-side LRU buffer cache (max 24MB / 10 files) so TV Range requests never re-hit Atlas
+interface CachedAudioBuffer {
+  buffer: Buffer;
+  mimeType: string;
+  fileName: string;
+  updatedAt: string;
+  resolvedKey: string;
+}
+const MAX_SERVER_AUDIO_CACHE_BYTES = 24 * 1024 * 1024;
+const MAX_SERVER_AUDIO_CACHE_ITEMS = 10;
+const serverAudioCache = new Map<string, CachedAudioBuffer>();
+const serverAudioInflight = new Map<string, Promise<CachedAudioBuffer | null>>();
+let serverAudioCacheBytes = 0;
+
+function evictServerAudioCache(targetKey: string) {
+  for (const [k, entry] of serverAudioCache.entries()) {
+    if (k === targetKey || entry.resolvedKey === targetKey) {
+      serverAudioCacheBytes -= entry.buffer.length;
+      serverAudioCache.delete(k);
+    }
+  }
+}
+
+function clearServerAudioCache() {
+  serverAudioCache.clear();
+  serverAudioCacheBytes = 0;
+}
+
+function putServerAudioCache(key: string, entry: CachedAudioBuffer) {
+  evictServerAudioCache(key);
+  if (entry.buffer.length > MAX_SERVER_AUDIO_CACHE_BYTES) return;
+  while (
+    (serverAudioCache.size >= MAX_SERVER_AUDIO_CACHE_ITEMS ||
+      serverAudioCacheBytes + entry.buffer.length > MAX_SERVER_AUDIO_CACHE_BYTES) &&
+    serverAudioCache.size > 0
+  ) {
+    const oldestKey = serverAudioCache.keys().next().value;
+    if (!oldestKey) break;
+    const oldest = serverAudioCache.get(oldestKey);
+    if (oldest) serverAudioCacheBytes -= oldest.buffer.length;
+    serverAudioCache.delete(oldestKey);
+  }
+  serverAudioCache.set(key, entry);
+  serverAudioCacheBytes += entry.buffer.length;
+}
+
+async function loadAudioBufferForKey(key: string): Promise<CachedAudioBuffer | null> {
+  const cached = serverAudioCache.get(key);
+  if (cached) {
+    // Refresh LRU order
+    serverAudioCache.delete(key);
+    serverAudioCache.set(key, cached);
+    return cached;
+  }
+
+  const inflight = serverAudioInflight.get(key);
+  if (inflight) {
+    return inflight;
+  }
+
+  const loaderPromise = (async (): Promise<CachedAudioBuffer | null> => {
+    try {
+      const database = await getDb();
+      const audioColl = database.collection('audio_files');
+
+      let record = await audioColl.findOne({ _id: key });
+      if (!record) return null;
+
+      if (record.aliasFor && record.aliasFor !== key) {
+        const cachedTarget = serverAudioCache.get(record.aliasFor);
+        if (cachedTarget) {
+          return cachedTarget;
+        }
+        const target = await audioColl.findOne({ _id: record.aliasFor });
+        if (target) {
+          record = target;
+        }
+      }
+
+      const dataUrl: string = record.dataUrl || '';
+      if (!dataUrl) return null;
+
+      let mimeType = 'audio/mpeg';
+      let base64Payload = dataUrl;
+      if (dataUrl.startsWith('data:')) {
+        const commaIdx = dataUrl.indexOf(',');
+        if (commaIdx === -1) return null;
+        const header = dataUrl.slice(5, commaIdx);
+        const semiIdx = header.indexOf(';');
+        const parsedMime = semiIdx !== -1 ? header.slice(0, semiIdx) : header;
+        if (parsedMime) mimeType = parsedMime;
+        base64Payload = dataUrl.slice(commaIdx + 1);
+      }
+
+      const audioBuffer = Buffer.from(base64Payload, 'base64');
+      if (audioBuffer.length === 0) return null;
+
+      const resolvedKey = record.key || record._id || key;
+      const entry: CachedAudioBuffer = {
+        buffer: audioBuffer,
+        mimeType,
+        fileName: String(record.fileName || `${resolvedKey}.mp3`).replace(/["\r\n]/g, ''),
+        updatedAt: record.updatedAt || '',
+        resolvedKey,
+      };
+
+      putServerAudioCache(key, entry);
+      if (resolvedKey !== key) {
+        putServerAudioCache(resolvedKey, entry);
+      }
+      return entry;
+    } finally {
+      serverAudioInflight.delete(key);
+    }
+  })();
+
+  serverAudioInflight.set(key, loaderPromise);
+  return loaderPromise;
+}
+
+// STREAM binary audio directly from MongoDB with HTTP Range support (200 / 206 Partial Content)
+app.get('/api/audio/stream/:key', async (req, res) => {
+  try {
+    const { key } = req.params;
+    const entry = await loadAudioBufferForKey(key);
+    if (!entry) {
+      return res.status(404).json({ error: 'Audio not found' });
+    }
+
+    const totalLength = entry.buffer.length;
+    res.setHeader('Content-Type', entry.mimeType);
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    res.setHeader('Content-Disposition', `inline; filename="${entry.fileName}"`);
+    if (entry.updatedAt) {
+      res.setHeader('ETag', `"${entry.updatedAt}"`);
+    }
+
+    const rangeHeader = req.headers.range;
+    if (rangeHeader && rangeHeader.startsWith('bytes=')) {
+      const parts = rangeHeader.replace(/bytes=/, '').split('-');
+      const start = parts[0] ? parseInt(parts[0], 10) : 0;
+      const requestedEnd = parts[1] ? parseInt(parts[1], 10) : totalLength - 1;
+      const end = Math.min(requestedEnd, totalLength - 1);
+
+      if (Number.isNaN(start) || Number.isNaN(end) || start < 0 || start >= totalLength || start > end) {
+        res.status(416).setHeader('Content-Range', `bytes */${totalLength}`);
+        return res.end();
+      }
+
+      const chunkSize = end - start + 1;
+      res.status(206);
+      res.setHeader('Content-Range', `bytes ${start}-${end}/${totalLength}`);
+      res.setHeader('Content-Length', String(chunkSize));
+      if (req.method === 'HEAD') {
+        return res.end();
+      }
+      return res.end(entry.buffer.subarray(start, end + 1));
+    }
+
+    res.status(200);
+    res.setHeader('Content-Length', String(totalLength));
+    if (req.method === 'HEAD') {
+      return res.end();
+    }
+    return res.end(entry.buffer);
+  } catch (err: any) {
+    console.error('Error streaming audio from MongoDB:', err);
+    res.status(500).json({ error: 'Failed to stream audio: ' + err.message });
+  }
+});
+
+// GET audio by key (metadata + streamUrl; include ?includeData=1 only if raw dataUrl explicitly requested)
 app.get('/api/audio/:key', async (req, res) => {
   try {
     const { key } = req.params;
+    const includeData = req.query.includeData === '1';
     const database = await getDb();
     const audioColl = database.collection('audio_files');
 
-    const record = await audioColl.findOne({ _id: key });
+    const projection = includeData ? {} : { dataUrl: 0 };
+    let record = await audioColl.findOne({ _id: key }, { projection });
     if (!record) {
       return res.status(404).json({ error: 'Audio not found' });
     }
 
-    // If alias, follow pointer
     if (record.aliasFor && record.aliasFor !== key) {
-      const target = await audioColl.findOne({ _id: record.aliasFor });
+      const target = await audioColl.findOne({ _id: record.aliasFor }, { projection });
       if (target) {
-        return res.json({
-          key: target.key,
-          fileName: target.fileName,
-          dataUrl: target.dataUrl,
-          updatedAt: target.updatedAt,
-        });
+        record = target;
       }
     }
 
     res.json({
       key: record.key,
       fileName: record.fileName,
-      dataUrl: record.dataUrl,
+      streamUrl: buildAudioStreamUrl(record.key, record.updatedAt),
+      ...(includeData ? { dataUrl: record.dataUrl } : {}),
       updatedAt: record.updatedAt,
     });
   } catch (err: any) {
@@ -421,14 +784,15 @@ app.get('/api/audio', async (req, res) => {
   }
 });
 
-// DELETE audio by key
+// DELETE audio by key (also deletes any aliases pointing to this key)
 app.delete('/api/audio/:key', async (req, res) => {
   try {
     const { key } = req.params;
     const database = await getDb();
     const audioColl = database.collection('audio_files');
 
-    await audioColl.deleteOne({ _id: key });
+    await audioColl.deleteMany({ $or: [{ _id: key }, { aliasFor: key }] });
+    evictServerAudioCache(key);
     res.json({ success: true, deletedKey: key });
   } catch (err: any) {
     res.status(500).json({ error: 'Failed to delete audio: ' + err.message });
