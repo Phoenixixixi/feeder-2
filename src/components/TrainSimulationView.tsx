@@ -313,60 +313,64 @@ export const TrainSimulationView: React.FC<TrainSimulationViewProps> = ({
   return (
     <div className="space-y-6">
       {/* Top Banner: Navigation, Title & Live Status */}
-      <div className="bg-gradient-to-r from-[#07152e] via-[#0b1e42] to-[#08152e] border-2 border-blue-700/80 rounded-2xl p-5 shadow-2xl">
+      <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-xs">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
           <div>
-            <div className="flex items-center gap-2 flex-wrap">
-              <span className="px-2.5 py-1 rounded-md bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 text-xs font-black uppercase tracking-wider flex items-center gap-1.5">
-                <Radio className="w-3.5 h-3.5 text-emerald-400 animate-pulse" />
-                MONITORING LIVE PERJALANAN KA FEEDER
+            <div className="flex items-center gap-2 flex-wrap text-xs">
+              <span className="font-bold text-emerald-700 uppercase tracking-wider flex items-center gap-1.5">
+                <Radio className="w-3.5 h-3.5 text-emerald-600" />
+                Monitoring Live Perjalanan KA Feeder
               </span>
-              <span className="px-2.5 py-1 rounded-md bg-cyan-500/20 text-cyan-300 border border-cyan-500/40 text-xs font-bold font-mono">
-                BANDUNG ⟷ CIMAHI ⟷ PADALARANG
+              <span className="text-slate-300">·</span>
+              <span className="font-mono-tabular font-semibold text-blue-700">
+                Bandung ⟷ Cimahi ⟷ Padalarang
               </span>
               {activeSchedule?.isDelayed && (
-                <span className="px-2.5 py-1 rounded-md bg-amber-500 text-slate-950 text-xs font-black uppercase flex items-center gap-1 animate-pulse">
-                  <AlertCircle className="w-3.5 h-3.5 fill-slate-950" />
-                  Jadwal Berstatus Terlambat (+{activeSchedule.delayMinutes ?? 0}m)
-                </span>
+                <>
+                  <span className="text-slate-300">·</span>
+                  <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-300 font-bold uppercase flex items-center gap-1">
+                    <AlertCircle className="w-3.5 h-3.5" />
+                    Terlambat (+{activeSchedule.delayMinutes ?? 0}m)
+                  </span>
+                </>
               )}
             </div>
-            <h2 className="text-xl sm:text-2xl font-black text-white mt-1.5 flex items-center gap-2">
-              <span>Live Tracking Kereta Arah Bandung & Arah Padalarang</span>
+            <h2 className="text-xl sm:text-2xl font-extrabold text-slate-900 mt-1.5">
+              Live Tracking Kereta Arah Bandung &amp; Arah Padalarang
             </h2>
-            <p className="text-xs text-blue-200/80 mt-1 max-w-2xl">
-              Memantau pergerakan dinamis <strong>Kereta Arah Padalarang</strong> dan <strong>Kereta Arah Bandung</strong> secara langsung (real-time) dengan pemberhentian 2 menit di Stasiun Cimahi.
+            <p className="text-xs text-slate-600 mt-1 max-w-2xl">
+              Memantau pergerakan dinamis <strong className="text-slate-900">Kereta Arah Padalarang</strong> dan <strong className="text-slate-900">Kereta Arah Bandung</strong> secara langsung (real-time) dengan pemberhentian 2 menit di Stasiun Cimahi.
             </p>
           </div>
 
           {/* Quick Schedule Switcher, Live Clock Indicator & Back button */}
           <div className="flex items-center gap-2.5 flex-wrap">
             {/* Live Real-time Clock Badge */}
-            <div className="flex items-center gap-2.5 bg-[#050e1f] border-2 border-emerald-500/60 rounded-xl px-3.5 py-2 shadow-inner">
-              <div className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-ping"></div>
+            <div className="flex items-center gap-2.5 bg-slate-50 border border-emerald-200 rounded-xl px-3.5 py-2">
+              <div className="w-2 h-2 rounded-full bg-emerald-600"></div>
               <div>
-                <div className="text-[9px] uppercase font-black tracking-widest text-emerald-400">
-                  WAKTU LIVE SISTEM
+                <div className="text-[10px] uppercase font-bold tracking-wider text-emerald-700">
+                  Waktu Live Sistem
                 </div>
-                <div className="text-lg font-black font-mono tracking-tight text-white flex items-baseline gap-1">
+                <div className="text-lg font-extrabold font-mono-tabular tracking-tight text-slate-900 flex items-baseline gap-1">
                   <span>{secondsToTimeString(simClockSec)}</span>
-                  <span className="text-[10px] font-sans text-emerald-300 font-bold">WIB</span>
+                  <span className="text-[10px] font-sans text-emerald-700 font-bold">WIB</span>
                 </div>
               </div>
             </div>
 
-            <div className="flex items-center gap-2 bg-[#050e1f] border border-blue-800/80 rounded-xl px-3 py-2">
-              <label htmlFor="schedule-select" className="text-xs text-blue-300 font-semibold whitespace-nowrap">
+            <div className="flex items-center gap-2 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2">
+              <label htmlFor="schedule-select" className="text-xs text-slate-600 font-semibold whitespace-nowrap">
                 Pilih Jadwal:
               </label>
               <select
                 id="schedule-select"
                 value={selectedScheduleId}
                 onChange={(e) => setSelectedScheduleId(e.target.value)}
-                className="bg-transparent text-white text-xs font-black outline-none cursor-pointer"
+                className="bg-transparent text-slate-900 text-xs font-bold outline-none cursor-pointer"
               >
                 {schedules.map((item) => (
-                  <option key={item.id} value={item.id} className="bg-[#0c1c38] text-white">
+                  <option key={item.id} value={item.id} className="bg-white text-slate-900">
                     {item.departureTime} WIB (Whoosh {item.whooshTrainNo}) {item.isDelayed ? '⚠️ Delay' : ''}
                   </option>
                 ))}
@@ -376,7 +380,7 @@ export const TrainSimulationView: React.FC<TrainSimulationViewProps> = ({
             {onBackToDashboard && (
               <button
                 onClick={onBackToDashboard}
-                className="px-3.5 py-2 rounded-xl bg-blue-900/80 hover:bg-blue-800 border border-blue-700 text-white text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer shadow"
+                className="px-3.5 py-2 rounded-xl bg-white hover:bg-slate-50 border border-slate-300 text-slate-700 text-xs font-semibold transition-colors flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
               >
                 <ChevronRight className="w-3.5 h-3.5 rotate-180" />
                 <span>Ke Tabel Jadwal</span>
@@ -387,38 +391,35 @@ export const TrainSimulationView: React.FC<TrainSimulationViewProps> = ({
       </div>
 
       {/* View Mode Selector: Google Maps vs Diagram Skematik */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-gradient-to-r from-[#061226] via-[#091a38] to-[#061226] border-2 border-blue-700/80 rounded-2xl p-3 shadow-xl">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white border border-slate-200 rounded-2xl p-3 shadow-xs">
         <div className="flex items-center gap-2">
           <button
             onClick={() => setViewMode('google_maps')}
-            className={`px-4 py-2 rounded-xl text-xs sm:text-sm font-black flex items-center gap-2 transition-all cursor-pointer ${
+            className={`px-4 py-2 rounded-xl text-xs sm:text-sm font-bold flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap ${
               viewMode === 'google_maps'
-                ? 'bg-gradient-to-r from-blue-600 to-cyan-600 text-white shadow-lg ring-2 ring-cyan-400/50 scale-[1.02]'
-                : 'text-blue-300 hover:text-white hover:bg-blue-900/50'
+                ? 'bg-blue-600 text-white shadow-xs'
+                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
             }`}
           >
-            <MapIcon className="w-4 h-4 text-cyan-200" />
+            <MapIcon className="w-4 h-4" />
             <span>Peta Google Maps (Jalur Rel)</span>
-            <span className="px-1.5 py-0.5 rounded bg-cyan-400 text-slate-950 text-[10px] font-black uppercase">
-              Aktif
-            </span>
           </button>
 
           <button
             onClick={() => setViewMode('schematic')}
-            className={`px-4 py-2 rounded-xl text-xs sm:text-sm font-black flex items-center gap-2 transition-all cursor-pointer ${
+            className={`px-4 py-2 rounded-xl text-xs sm:text-sm font-bold flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap ${
               viewMode === 'schematic'
-                ? 'bg-gradient-to-r from-indigo-600 to-blue-700 text-white shadow-lg ring-2 ring-indigo-400/50 scale-[1.02]'
-                : 'text-blue-300 hover:text-white hover:bg-blue-900/50'
+                ? 'bg-blue-600 text-white shadow-xs'
+                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
             }`}
           >
-            <Layers className="w-4 h-4 text-indigo-300" />
+            <Layers className="w-4 h-4" />
             <span>Diagram Rel Skematik (SVG)</span>
           </button>
         </div>
 
-        <div className="text-xs text-blue-200/80 font-medium px-2 flex items-center gap-1.5">
-          <span className="w-2 h-2 rounded-full bg-cyan-400 animate-pulse"></span>
+        <div className="text-xs text-slate-600 font-medium px-2 flex items-center gap-1.5">
+          <span className="w-2 h-2 rounded-full bg-blue-600"></span>
           <span>
             {viewMode === 'google_maps'
               ? 'Model Google Maps dengan jalur rel & lintasan KA Feeder Bandung - Cimahi - Padalarang'
@@ -1300,32 +1301,32 @@ export const TrainSimulationView: React.FC<TrainSimulationViewProps> = ({
       {/* Two Telemetry & Status HUD Cards: Kereta Arah Padalarang & Kereta Arah Bandung */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
         {/* CARD 1: KERETA ARAH PADALARANG */}
-        <div className="bg-gradient-to-br from-[#0c1e3d] to-[#08152e] border-2 border-blue-600/80 rounded-2xl p-5 shadow-xl space-y-4">
-          <div className="flex items-center justify-between border-b border-blue-800/80 pb-3">
+        <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-xs space-y-4">
+          <div className="flex items-center justify-between border-b border-slate-200 pb-3">
             <div className="flex items-center gap-3">
-              <div className="w-11 h-11 rounded-xl bg-cyan-600 flex items-center justify-center text-white shadow-md">
+              <div className="w-11 h-11 rounded-xl bg-blue-50 border border-blue-200 flex items-center justify-center text-blue-600">
                 <Train className="w-6 h-6" />
               </div>
               <div>
                 <div className="flex items-center gap-2">
-                  <span className="font-black text-lg text-white">
+                  <span className="font-extrabold text-lg text-slate-900">
                     Kereta Arah Padalarang
                   </span>
-                  <span className="px-2 py-0.5 rounded bg-cyan-700 text-white font-black text-[10px] uppercase">
+                  <span className="px-2 py-0.5 rounded bg-blue-50 border border-blue-200 text-blue-700 font-bold text-[10px] uppercase">
                     Jalur Hilir
                   </span>
                 </div>
-                <div className="text-xs text-blue-300 font-medium">
+                <div className="text-xs text-slate-500 font-medium">
                   Rute: Stasiun Bandung ➔ Cimahi ➔ Padalarang
                 </div>
               </div>
             </div>
 
             <div className="text-right">
-              <div className="text-2xl font-black font-mono text-cyan-300">
-                {downTrainState.speed} <span className="text-xs font-sans text-blue-300">km/j</span>
+              <div className="text-2xl font-extrabold font-mono-tabular text-blue-700">
+                {downTrainState.speed} <span className="text-xs font-sans text-slate-500">km/j</span>
               </div>
-              <div className="text-[10px] text-blue-400 font-semibold uppercase tracking-wider">
+              <div className="text-[10px] text-slate-500 font-semibold uppercase tracking-wider">
                 Kecepatan Saat Ini
               </div>
             </div>
@@ -1334,96 +1335,96 @@ export const TrainSimulationView: React.FC<TrainSimulationViewProps> = ({
           {/* Status & Progress Bar */}
           <div>
             <div className="flex items-center justify-between text-xs mb-1.5 font-bold">
-              <span className="text-white flex items-center gap-1.5">
-                <MapPin className="w-3.5 h-3.5 text-cyan-400" />
+              <span className="text-slate-800 flex items-center gap-1.5">
+                <MapPin className="w-3.5 h-3.5 text-blue-600" />
                 {downTrainState.currentSegment}
               </span>
-              <span className="font-mono text-cyan-400">
+              <span className="font-mono-tabular text-blue-700">
                 {Math.round(downTrainState.progressRatio * 100)}%
               </span>
             </div>
-            <div className="w-full h-3 bg-blue-950 rounded-full overflow-hidden border border-blue-800">
+            <div className="w-full h-3 bg-slate-100 rounded-full overflow-hidden border border-slate-200">
               <div
-                className="h-full bg-gradient-to-r from-blue-500 via-cyan-400 to-emerald-400 rounded-full transition-all duration-300"
+                className="h-full bg-gradient-to-r from-blue-600 to-emerald-500 rounded-full transition-all duration-300"
                 style={{ width: `${Math.round(downTrainState.progressRatio * 100)}%` }}
               ></div>
             </div>
           </div>
 
           {/* Detailed Timetable Milestones */}
-          <div className="grid grid-cols-3 gap-2.5 pt-1 text-center font-mono">
-            <div className="bg-[#061226] p-2.5 rounded-xl border border-blue-900">
-              <div className="text-[10px] text-blue-400 font-sans font-bold">BERANGKAT BDG</div>
-              <div className="text-sm font-black text-white">{depBandungTime}</div>
-              <div className="text-[9px] text-blue-300 font-sans">Peron 5/6</div>
+          <div className="grid grid-cols-3 gap-2.5 pt-1 text-center font-mono-tabular">
+            <div className="bg-slate-50 p-2.5 rounded-xl border border-slate-200">
+              <div className="text-[10px] text-slate-500 font-sans font-bold">BERANGKAT BDG</div>
+              <div className="text-sm font-extrabold text-slate-900">{depBandungTime}</div>
+              <div className="text-[10px] text-slate-500 font-sans">Peron 5/6</div>
             </div>
 
             <div className={`p-2.5 rounded-xl border ${
               downTrainState.status === 'DWELL_CMI'
-                ? 'bg-emerald-950/80 border-emerald-500 ring-2 ring-emerald-400/30'
-                : 'bg-[#061226] border-blue-900'
+                ? 'bg-emerald-50 border-emerald-400 ring-2 ring-emerald-500/20'
+                : 'bg-slate-50 border-slate-200'
             }`}>
-              <div className="text-[10px] text-emerald-400 font-sans font-bold">CIMAHI (BERHENTI 2M)</div>
-              <div className="text-sm font-black text-emerald-300">
+              <div className="text-[10px] text-emerald-700 font-sans font-bold">CIMAHI (2 MENIT)</div>
+              <div className="text-sm font-extrabold text-emerald-800">
                 {secondsToTimeString(t_arr_cmi_sec).substring(0, 5)} - {secondsToTimeString(t_dep_cmi_sec).substring(0, 5)}
               </div>
-              <div className="text-[9px] text-emerald-400/80 font-sans">
+              <div className="text-[10px] text-emerald-700 font-sans">
                 {downTrainState.status === 'DWELL_CMI'
                   ? `Sisa: ${formatMinutesSeconds(downTrainState.dwellRemainingSec)}`
                   : 'Jalur 1'}
               </div>
             </div>
 
-            <div className="bg-[#061226] p-2.5 rounded-xl border border-blue-900">
-              <div className="text-[10px] text-cyan-400 font-sans font-bold">TIBA PADALARANG</div>
-              <div className="text-sm font-black text-cyan-300">
+            <div className="bg-slate-50 p-2.5 rounded-xl border border-slate-200">
+              <div className="text-[10px] text-blue-700 font-sans font-bold">TIBA PADALARANG</div>
+              <div className="text-sm font-extrabold text-blue-700">
                 {secondsToTimeString(t_arr_pdl_sec).substring(0, 5)}
               </div>
-              <div className="text-[9px] text-cyan-400/80 font-sans">Sambung Whoosh</div>
+              <div className="text-[10px] text-slate-500 font-sans">Sambung Whoosh</div>
             </div>
           </div>
 
           {/* Connection to Whoosh Info */}
-          <div className="bg-blue-950/60 border border-blue-800 rounded-xl p-3 flex items-center justify-between text-xs">
+          <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 flex items-center justify-between text-xs">
             <div className="flex items-center gap-2">
-              <Zap className="w-4 h-4 text-amber-400" />
-              <span className="text-blue-200">
-                Koneksi Kereta Cepat Whoosh <strong>{downTrainState.whooshNo}</strong>:
+              <Zap className="w-4 h-4 text-amber-600" />
+              <span className="text-slate-700">
+                Koneksi Kereta Cepat Whoosh <strong className="text-slate-900">{downTrainState.whooshNo}</strong>:
               </span>
             </div>
-            <div className="font-mono font-bold text-amber-300">
+            <div className="font-mono-tabular font-bold text-slate-900">
               Berangkat Padalarang {depWhooshTime} WIB
             </div>
           </div>
         </div>
 
         {/* CARD 2: KERETA ARAH BANDUNG */}
-        <div className="bg-gradient-to-br from-[#0c1e3d] to-[#08152e] border-2 border-rose-800/80 rounded-2xl p-5 shadow-xl space-y-4">
-          <div className="flex items-center justify-between border-b border-blue-800/80 pb-3">
+        <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-xs space-y-4">
+          <div className="flex items-center justify-between border-b border-slate-200 pb-3">
             <div className="flex items-center gap-3">
-              <div className="w-11 h-11 rounded-xl bg-rose-600 flex items-center justify-center text-white shadow-md">
+              <div className="w-11 h-11 rounded-xl bg-rose-50 border border-rose-200 flex items-center justify-center text-rose-600">
                 <Train className="w-6 h-6" />
               </div>
               <div>
                 <div className="flex items-center gap-2">
-                  <span className="font-black text-lg text-white">
+                  <span className="font-extrabold text-lg text-slate-900">
                     Kereta Arah Bandung
                   </span>
-                  <span className="px-2 py-0.5 rounded bg-rose-700 text-white font-black text-[10px] uppercase">
+                  <span className="px-2 py-0.5 rounded bg-rose-50 border border-rose-200 text-rose-700 font-bold text-[10px] uppercase">
                     Jalur Hulu
                   </span>
                 </div>
-                <div className="text-xs text-blue-300 font-medium">
+                <div className="text-xs text-slate-500 font-medium">
                   Rute: Stasiun Padalarang ➔ Cimahi ➔ Bandung
                 </div>
               </div>
             </div>
 
             <div className="text-right">
-              <div className="text-2xl font-black font-mono text-rose-400">
-                {upTrainState.speed} <span className="text-xs font-sans text-blue-300">km/j</span>
+              <div className="text-2xl font-extrabold font-mono-tabular text-rose-600">
+                {upTrainState.speed} <span className="text-xs font-sans text-slate-500">km/j</span>
               </div>
-              <div className="text-[10px] text-blue-400 font-semibold uppercase tracking-wider">
+              <div className="text-[10px] text-slate-500 font-semibold uppercase tracking-wider">
                 Kecepatan Saat Ini
               </div>
             </div>
@@ -1432,66 +1433,66 @@ export const TrainSimulationView: React.FC<TrainSimulationViewProps> = ({
           {/* Status & Progress Bar */}
           <div>
             <div className="flex items-center justify-between text-xs mb-1.5 font-bold">
-              <span className="text-white flex items-center gap-1.5">
-                <MapPin className="w-3.5 h-3.5 text-rose-400" />
+              <span className="text-slate-800 flex items-center gap-1.5">
+                <MapPin className="w-3.5 h-3.5 text-rose-600" />
                 {upTrainState.currentSegment}
               </span>
-              <span className="font-mono text-rose-400">
+              <span className="font-mono-tabular text-rose-600">
                 {Math.round(upTrainState.progressRatio * 100)}%
               </span>
             </div>
-            <div className="w-full h-3 bg-blue-950 rounded-full overflow-hidden border border-blue-800">
+            <div className="w-full h-3 bg-slate-100 rounded-full overflow-hidden border border-slate-200">
               <div
-                className="h-full bg-gradient-to-r from-rose-500 via-amber-400 to-emerald-400 rounded-full transition-all duration-300"
+                className="h-full bg-gradient-to-r from-rose-500 to-emerald-500 rounded-full transition-all duration-300"
                 style={{ width: `${Math.round(upTrainState.progressRatio * 100)}%` }}
               ></div>
             </div>
           </div>
 
           {/* Detailed Timetable Milestones */}
-          <div className="grid grid-cols-3 gap-2.5 pt-1 text-center font-mono">
-            <div className="bg-[#061226] p-2.5 rounded-xl border border-blue-900">
-              <div className="text-[10px] text-blue-400 font-sans font-bold">BERANGKAT PDL</div>
-              <div className="text-sm font-black text-white">
+          <div className="grid grid-cols-3 gap-2.5 pt-1 text-center font-mono-tabular">
+            <div className="bg-slate-50 p-2.5 rounded-xl border border-slate-200">
+              <div className="text-[10px] text-slate-500 font-sans font-bold">BERANGKAT PDL</div>
+              <div className="text-sm font-extrabold text-slate-900">
                 {secondsToTimeString(u_dep_pdl_sec).substring(0, 5)}
               </div>
-              <div className="text-[9px] text-blue-300 font-sans">Padalarang</div>
+              <div className="text-[10px] text-slate-500 font-sans">Padalarang</div>
             </div>
 
             <div className={`p-2.5 rounded-xl border ${
               upTrainState.status === 'DWELL_CMI'
-                ? 'bg-emerald-950/80 border-emerald-500 ring-2 ring-emerald-400/30'
-                : 'bg-[#061226] border-blue-900'
+                ? 'bg-emerald-50 border-emerald-400 ring-2 ring-emerald-500/20'
+                : 'bg-slate-50 border-slate-200'
             }`}>
-              <div className="text-[10px] text-emerald-400 font-sans font-bold">CIMAHI (BERHENTI 2M)</div>
-              <div className="text-sm font-black text-emerald-300">
+              <div className="text-[10px] text-emerald-700 font-sans font-bold">CIMAHI (2 MENIT)</div>
+              <div className="text-sm font-extrabold text-emerald-800">
                 {secondsToTimeString(u_arr_cmi_sec).substring(0, 5)} - {secondsToTimeString(u_dep_cmi_sec).substring(0, 5)}
               </div>
-              <div className="text-[9px] text-emerald-400/80 font-sans">
+              <div className="text-[10px] text-emerald-700 font-sans">
                 {upTrainState.status === 'DWELL_CMI'
                   ? `Sisa: ${formatMinutesSeconds(upTrainState.dwellRemainingSec)}`
                   : 'Jalur 2'}
               </div>
             </div>
 
-            <div className="bg-[#061226] p-2.5 rounded-xl border border-blue-900">
-              <div className="text-[10px] text-rose-400 font-sans font-bold">TIBA BANDUNG</div>
-              <div className="text-sm font-black text-rose-300">
+            <div className="bg-slate-50 p-2.5 rounded-xl border border-slate-200">
+              <div className="text-[10px] text-rose-700 font-sans font-bold">TIBA BANDUNG</div>
+              <div className="text-sm font-extrabold text-rose-700">
                 {secondsToTimeString(u_arr_bdg_sec).substring(0, 5)}
               </div>
-              <div className="text-[9px] text-rose-400/80 font-sans">Stasiun Akhir</div>
+              <div className="text-[10px] text-slate-500 font-sans">Stasiun Akhir</div>
             </div>
           </div>
 
           {/* Train Schedule Information Banner */}
-          <div className="bg-rose-950/40 border border-rose-900 rounded-xl p-3 flex items-center justify-between text-xs">
+          <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 flex items-center justify-between text-xs">
             <div className="flex items-center gap-2">
-              <Info className="w-4 h-4 text-rose-400" />
-              <span className="text-blue-200">
+              <Info className="w-4 h-4 text-rose-600" />
+              <span className="text-slate-700">
                 Waktu Kedatangan di Stasiun Bandung:
               </span>
             </div>
-            <div className="font-mono font-bold text-rose-300">
+            <div className="font-mono-tabular font-bold text-rose-700">
               {secondsToTimeString(u_arr_bdg_sec).substring(0, 5)} WIB (Selesai Trip)
             </div>
           </div>

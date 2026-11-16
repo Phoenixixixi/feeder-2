@@ -667,211 +667,177 @@ export function stopCurrentAlertAudio(): void {
   }
 }
 
-/**
- * Plays an authentic 4-tone train station melodic chime (E5 -> G#5 -> B5 -> E6).
- */
-export function playStationChime(volume = 0.8): Promise<void> {
-  return new Promise((resolve) => {
-    try {
-      const ctx = getAudioContext();
-      const now = ctx.currentTime;
-      const notes = [
-        { freq: 659.25, time: 0.0, duration: 0.4 }, // E5
-        { freq: 830.61, time: 0.35, duration: 0.4 }, // G#5
-        { freq: 987.77, time: 0.7, duration: 0.45 }, // B5
-        { freq: 1318.51, time: 1.1, duration: 0.9 }, // E6
-      ];
+interface ChimeNote {
+  freq: number;
+  delay: number;
+  dur: number;
+}
 
-      const oscNodes: OscillatorNode[] = [];
-      const gainNodes: GainNode[] = [];
+async function playSynthesizedStationChime(
+  notes: ChimeNote[],
+  totalDurationMs: number,
+  volume = 0.8,
+  meterLabel = 'Bell Stasiun'
+): Promise<void> {
+  if (typeof window === 'undefined') return;
 
-      notes.forEach(({ freq, time, duration }) => {
-        // Oscillator 1 (Warm tone)
-        const osc = ctx.createOscillator();
-        const gain = ctx.createGain();
+  const safeVol = Math.max(0, Math.min(1, volume));
+  if (safeVol <= 0) return;
 
-        // Oscillator 2 (Bell overtone)
-        const oscOvertone = ctx.createOscillator();
-        const gainOvertone = ctx.createGain();
+  let finished = false;
+  let cancelled = false;
+  let timerId: ReturnType<typeof setTimeout> | null = null;
+  let endMeter: (() => void) | null = null;
+  const createdNodes: AudioNode[] = [];
+  const activeOscs: OscillatorNode[] = [];
 
-        osc.type = 'sine';
-        osc.frequency.setValueAtTime(freq, now + time);
+  return new Promise<void>((resolve) => {
+    const finish = (wasCancelled = false) => {
+      if (finished) return;
+      finished = true;
+      if (wasCancelled) cancelled = true;
+      activeChimeCleanups.delete(cleanupChime);
 
-        oscOvertone.type = 'triangle';
-        oscOvertone.frequency.setValueAtTime(freq * 2, now + time);
-
-        // Balanced chime envelope aligned with -23 LUFS normalized announcements
-        const safeVol = Math.max(0, Math.min(1, volume));
-        gain.gain.setValueAtTime(0.0001, now + time);
-        gain.gain.exponentialRampToValueAtTime(Math.max(0.0002, safeVol * 0.15), now + time + 0.04);
-        gain.gain.exponentialRampToValueAtTime(0.0001, now + time + duration);
-
-        gainOvertone.gain.setValueAtTime(0.0001, now + time);
-        gainOvertone.gain.exponentialRampToValueAtTime(Math.max(0.0002, safeVol * 0.045), now + time + 0.03);
-        gainOvertone.gain.exponentialRampToValueAtTime(0.0001, now + time + duration * 0.7);
-
-        const safetyDest = getMasterSafetyNode(ctx);
-        osc.connect(gain);
-        gain.connect(safetyDest);
-
-        oscOvertone.connect(gainOvertone);
-        gainOvertone.connect(safetyDest);
-
-        osc.start(now + time);
-        osc.stop(now + time + duration);
-
-        oscOvertone.start(now + time);
-        oscOvertone.stop(now + time + duration);
-
-        oscNodes.push(osc, oscOvertone);
-        gainNodes.push(gain, gainOvertone);
-      });
-
-      const endMeter = beginMeterSession('chime', 'Bell Stasiun Pembuka');
-      let finished = false;
-      let timerId: ReturnType<typeof setTimeout> | null = null;
-
-      const cleanupChime = () => {
-        if (finished) return;
-        finished = true;
-        activeChimeCleanups.delete(cleanupChime);
-        if (timerId !== null) {
-          clearTimeout(timerId);
-          timerId = null;
+      if (timerId !== null) {
+        clearTimeout(timerId);
+        timerId = null;
+      }
+      for (const osc of activeOscs) {
+        try {
+          osc.stop();
+          osc.disconnect();
+        } catch {
+          // ignore
         }
-        for (const osc of oscNodes) {
-          try {
-            osc.stop();
-            osc.disconnect();
-          } catch {
-            // ignore
-          }
+      }
+      activeOscs.length = 0;
+      for (const node of createdNodes) {
+        try {
+          node.disconnect();
+        } catch {
+          // ignore
         }
-        for (const g of gainNodes) {
-          try {
-            g.disconnect();
-          } catch {
-            // ignore
-          }
+      }
+      createdNodes.length = 0;
+      if (endMeter) {
+        try {
+          endMeter();
+        } catch {
+          // ignore
         }
-        endMeter();
-        resolve();
-      };
-
-      activeChimeCleanups.add(cleanupChime);
-      timerId = setTimeout(() => {
-        if (finished) return;
-        finished = true;
-        activeChimeCleanups.delete(cleanupChime);
-        endMeter();
-        resolve();
-      }, 2100);
-    } catch (err) {
-      console.warn('Audio playback error:', err);
+        endMeter = null;
+      }
       resolve();
-    }
+    };
+
+    const cleanupChime = () => finish(true);
+    activeChimeCleanups.add(cleanupChime);
+
+    void (async () => {
+      try {
+        const ctx = getAudioContext();
+        if (ctx.state === 'suspended' || (ctx.state as string) === 'interrupted') {
+          await Promise.race([
+            ctx.resume().catch(() => {}),
+            new Promise<void>((r) => setTimeout(r, 250)),
+          ]);
+        }
+
+        if (cancelled || finished || ctx.state !== 'running') {
+          finish(false);
+          return;
+        }
+
+        const now = ctx.currentTime + 0.02;
+        const safetyDest = getMasterSafetyNode(ctx);
+
+        const masterGain = ctx.createGain();
+        masterGain.gain.setValueAtTime(safeVol * 0.62, now);
+        masterGain.connect(safetyDest);
+        createdNodes.push(masterGain);
+
+        endMeter = beginMeterSession('chime', meterLabel);
+
+        for (const n of notes) {
+          const startAt = now + n.delay;
+          const endAt = startAt + n.dur;
+
+          // Fundamental pure bell tone
+          const osc1 = ctx.createOscillator();
+          osc1.type = 'sine';
+          osc1.frequency.setValueAtTime(n.freq, startAt);
+
+          const g1 = ctx.createGain();
+          g1.gain.setValueAtTime(0.0001, startAt);
+          g1.gain.linearRampToValueAtTime(0.42, startAt + 0.02);
+          g1.gain.exponentialRampToValueAtTime(0.0001, endAt);
+
+          osc1.connect(g1);
+          g1.connect(masterGain);
+          osc1.start(startAt);
+          osc1.stop(endAt + 0.04);
+          activeOscs.push(osc1);
+          createdNodes.push(g1);
+
+          // Soft octave shimmer
+          const osc2 = ctx.createOscillator();
+          osc2.type = 'sine';
+          osc2.frequency.setValueAtTime(n.freq * 2, startAt);
+
+          const g2 = ctx.createGain();
+          g2.gain.setValueAtTime(0.0001, startAt);
+          g2.gain.linearRampToValueAtTime(0.11, startAt + 0.015);
+          g2.gain.exponentialRampToValueAtTime(0.0001, startAt + n.dur * 0.55);
+
+          osc2.connect(g2);
+          g2.connect(masterGain);
+          osc2.start(startAt);
+          osc2.stop(startAt + n.dur * 0.6 + 0.04);
+          activeOscs.push(osc2);
+          createdNodes.push(g2);
+        }
+
+        timerId = setTimeout(() => finish(false), totalDurationMs);
+      } catch (err) {
+        console.warn('Station chime synthesis error:', err);
+        finish(false);
+      }
+    })();
   });
 }
 
 /**
- * Plays an authentic closing train station bell/chime (outro chime: E6 -> B5 -> G#5 -> E5).
+ * Plays the original ascending 4-note station opening bell chime (E5 -> G#5 -> B5 -> E6).
+ */
+export function playStationChime(volume = 0.8): Promise<void> {
+  return playSynthesizedStationChime(
+    [
+      { freq: 659.25, delay: 0.0, dur: 0.85 },  // E5
+      { freq: 830.61, delay: 0.28, dur: 0.85 }, // G#5
+      { freq: 987.77, delay: 0.56, dur: 0.85 }, // B5
+      { freq: 1318.51, delay: 0.84, dur: 1.3 }, // E6
+    ],
+    2100,
+    volume,
+    'Bell Stasiun Pembuka'
+  );
+}
+
+/**
+ * Plays the original descending 4-note station closing bell chime (E6 -> B5 -> G#5 -> E5).
  */
 export function playStationClosingChime(volume = 0.8): Promise<void> {
-  return new Promise((resolve) => {
-    try {
-      const ctx = getAudioContext();
-      const now = ctx.currentTime;
-      // Melodic descending station outro chime
-      const notes = [
-        { freq: 1318.51, time: 0.0, duration: 0.38 }, // E6
-        { freq: 987.77, time: 0.32, duration: 0.38 },  // B5
-        { freq: 830.61, time: 0.65, duration: 0.42 }, // G#5
-        { freq: 659.25, time: 1.0, duration: 1.1 },   // E5 (resonant concluding tone)
-      ];
-
-      const oscNodes: OscillatorNode[] = [];
-      const gainNodes: GainNode[] = [];
-
-      notes.forEach(({ freq, time, duration }) => {
-        const osc = ctx.createOscillator();
-        const gain = ctx.createGain();
-        const oscOvertone = ctx.createOscillator();
-        const gainOvertone = ctx.createGain();
-
-        osc.type = 'sine';
-        osc.frequency.setValueAtTime(freq, now + time);
-
-        oscOvertone.type = 'triangle';
-        oscOvertone.frequency.setValueAtTime(freq * 2, now + time);
-
-        const safeVol = Math.max(0, Math.min(1, volume));
-        gain.gain.setValueAtTime(0.0001, now + time);
-        gain.gain.exponentialRampToValueAtTime(Math.max(0.0002, safeVol * 0.14), now + time + 0.04);
-        gain.gain.exponentialRampToValueAtTime(0.0001, now + time + duration);
-
-        gainOvertone.gain.setValueAtTime(0.0001, now + time);
-        gainOvertone.gain.exponentialRampToValueAtTime(Math.max(0.0002, safeVol * 0.04), now + time + 0.03);
-        gainOvertone.gain.exponentialRampToValueAtTime(0.0001, now + time + duration * 0.7);
-
-        const safetyDest = getMasterSafetyNode(ctx);
-        osc.connect(gain);
-        gain.connect(safetyDest);
-        oscOvertone.connect(gainOvertone);
-        gainOvertone.connect(safetyDest);
-
-        osc.start(now + time);
-        osc.stop(now + time + duration);
-        oscOvertone.start(now + time);
-        oscOvertone.stop(now + time + duration);
-
-        oscNodes.push(osc, oscOvertone);
-        gainNodes.push(gain, gainOvertone);
-      });
-
-      const endMeter = beginMeterSession('chime', 'Bell Stasiun Penutup');
-      let finished = false;
-      let timerId: ReturnType<typeof setTimeout> | null = null;
-
-      const cleanupChime = () => {
-        if (finished) return;
-        finished = true;
-        activeChimeCleanups.delete(cleanupChime);
-        if (timerId !== null) {
-          clearTimeout(timerId);
-          timerId = null;
-        }
-        for (const osc of oscNodes) {
-          try {
-            osc.stop();
-            osc.disconnect();
-          } catch {
-            // ignore
-          }
-        }
-        for (const g of gainNodes) {
-          try {
-            g.disconnect();
-          } catch {
-            // ignore
-          }
-        }
-        endMeter();
-        resolve();
-      };
-
-      activeChimeCleanups.add(cleanupChime);
-      timerId = setTimeout(() => {
-        if (finished) return;
-        finished = true;
-        activeChimeCleanups.delete(cleanupChime);
-        endMeter();
-        resolve();
-      }, 2100);
-    } catch (err) {
-      console.warn('Closing chime error:', err);
-      resolve();
-    }
-  });
+  return playSynthesizedStationChime(
+    [
+      { freq: 1318.51, delay: 0.0, dur: 0.85 }, // E6
+      { freq: 987.77, delay: 0.28, dur: 0.85 }, // B5
+      { freq: 830.61, delay: 0.56, dur: 0.85 }, // G#5
+      { freq: 659.25, delay: 0.84, dur: 1.3 },  // E5
+    ],
+    2100,
+    volume,
+    'Bell Stasiun Penutup'
+  );
 }
 
 /**

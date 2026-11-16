@@ -245,48 +245,49 @@ export const AdminAudioDecibelMonitor: React.FC<AdminAudioDecibelMonitorProps> =
   const isAnyPlaying = meter.isActive || Boolean(localPlayingKey) || externalActivePlaying;
 
   return (
-    <div className="bg-gradient-to-br from-[#07142b] via-[#091936] to-[#061124] border-2 border-cyan-600/70 rounded-2xl p-4 sm:p-5 shadow-[0_0_25px_rgba(6,182,212,0.16)] space-y-4">
+    <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 shadow-xs space-y-4">
       {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-100">
         <div className="flex items-center gap-3 min-w-0">
           <div
-            className={`w-10 h-10 rounded-xl flex items-center justify-center flex-shrink-0 border ${
+            className={`w-10 h-10 rounded-lg flex items-center justify-center flex-shrink-0 border ${
               meter.isActive
-                ? 'bg-cyan-500/20 border-cyan-400 text-cyan-300 shadow-[0_0_15px_rgba(34,211,238,0.35)]'
-                : 'bg-slate-900 border-slate-700 text-slate-400'
+                ? 'bg-blue-50 border-blue-200 text-blue-600'
+                : 'bg-slate-50 border-slate-200 text-slate-500'
             }`}
           >
             <Activity className={`w-5 h-5 ${meter.isActive ? 'animate-pulse' : ''}`} />
           </div>
           <div className="min-w-0">
-            <div className="flex items-center gap-2 flex-wrap">
-              <h3 className="text-sm sm:text-base font-black text-white tracking-wide">
+            <div className="flex items-center gap-2.5 flex-wrap">
+              <h3 className="text-sm sm:text-base font-bold text-slate-900">
                 Monitor Desibel Output Audio (Cek Mixer TOA)
               </h3>
+              <span className="text-xs text-slate-400" aria-hidden="true">·</span>
               {!hasMeasuredPeak && !meter.isActive ? (
-                <span className="px-2 py-0.5 rounded bg-slate-800 border border-slate-700 text-slate-400 text-[10px] font-bold uppercase tracking-wider">
+                <span className="text-xs font-semibold text-slate-500">
                   Standby
                 </span>
               ) : isOverload ? (
-                <span className="px-2 py-0.5 rounded bg-rose-500/20 border border-rose-400 text-rose-300 text-[10px] font-black uppercase tracking-wider flex items-center gap-1">
-                  <ShieldAlert className="w-3 h-3" />
+                <span className="text-xs font-bold text-rose-700 inline-flex items-center gap-1">
+                  <ShieldAlert className="w-3.5 h-3.5" />
                   Overload (&gt; -0.5 dBFS)
                 </span>
               ) : isNearLimit ? (
-                <span className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-400 text-amber-300 text-[10px] font-black uppercase tracking-wider">
+                <span className="text-xs font-bold text-amber-700">
                   Mendekati Batas (&gt; -2 dBFS)
                 </span>
               ) : (
-                <span className="px-2 py-0.5 rounded bg-emerald-500/20 border border-emerald-400 text-emerald-300 text-[10px] font-black uppercase tracking-wider flex items-center gap-1">
-                  <ShieldCheck className="w-3 h-3" />
+                <span className="text-xs font-bold text-emerald-700 inline-flex items-center gap-1">
+                  <ShieldCheck className="w-3.5 h-3.5" />
                   Aman Untuk Mixer TOA
                 </span>
               )}
             </div>
-            <p className="text-[11px] text-blue-200/75 mt-0.5 truncate">
+            <p className="text-xs text-slate-500 mt-0.5 truncate">
               {meter.isActive && meter.label
                 ? `Sedang mengukur: ${meter.label}`
-                : 'Putar audio jadwal/universal di dashboard atau pilih file di bawah untuk memantau desibel (dBFS) secara langsung.'}
+                : 'Putar audio jadwal/universal atau pilih file di bawah untuk memantau desibel (dBFS) secara langsung.'}
             </p>
           </div>
         </div>
@@ -296,7 +297,7 @@ export const AdminAudioDecibelMonitor: React.FC<AdminAudioDecibelMonitorProps> =
             <button
               type="button"
               onClick={handleStopEverything}
-              className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow"
+              className="px-3 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap shrink-0"
             >
               <Square className="w-3.5 h-3.5 fill-white" />
               <span>Stop</span>
@@ -305,23 +306,23 @@ export const AdminAudioDecibelMonitor: React.FC<AdminAudioDecibelMonitorProps> =
           <button
             type="button"
             onClick={() => resetAudioMeterPeakHold()}
-            className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-200 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+            className="px-3 py-2 rounded-lg bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap shrink-0"
             title="Reset angka Peak Tertinggi (Max Hold)"
           >
-            <RotateCcw className="w-3.5 h-3.5" />
+            <RotateCcw className="w-3.5 h-3.5 text-slate-500" />
             <span>Reset Peak</span>
           </button>
         </div>
       </div>
 
       {/* Real-time dBFS Bar & Metrics */}
-      <div className="bg-[#040c1b] border border-blue-900/80 rounded-xl p-3.5 space-y-3">
+      <div className="bg-slate-50 border border-slate-200/80 rounded-xl p-3.5 sm:p-4 space-y-3">
         {/* dB Scale Bar */}
         <div className="space-y-1.5">
-          <div className="relative h-5 bg-slate-950 rounded-lg overflow-hidden border border-slate-800">
+          <div className="relative h-5 bg-white rounded-lg overflow-hidden border border-slate-200">
             {/* Background danger zone tint (> -2 dBFS) */}
             <div
-              className="absolute top-0 bottom-0 right-0 bg-rose-950/60"
+              className="absolute top-0 bottom-0 right-0 bg-rose-50"
               style={{ left: `${safeThresholdPct}%` }}
             />
             {/* Peak meter fill */}
@@ -332,17 +333,17 @@ export const AdminAudioDecibelMonitor: React.FC<AdminAudioDecibelMonitorProps> =
                   : meter.peakDbfs > -12
                   ? 'bg-gradient-to-r from-emerald-500 to-amber-400'
                   : 'bg-emerald-500'
-              } opacity-35`}
+              } opacity-30`}
               style={{ width: `${peakPct}%` }}
             />
             {/* RMS meter fill */}
             <div
               className={`absolute top-0.5 bottom-0.5 left-0 rounded-r transition-[width] duration-75 ${
                 meter.rmsDbfs > -2
-                  ? 'bg-gradient-to-r from-emerald-500 via-amber-400 to-rose-500'
+                  ? 'bg-gradient-to-r from-emerald-500 via-amber-500 to-rose-600'
                   : meter.rmsDbfs > -12
-                  ? 'bg-gradient-to-r from-emerald-500 to-amber-400'
-                  : 'bg-gradient-to-r from-teal-500 to-emerald-400'
+                  ? 'bg-gradient-to-r from-emerald-500 to-amber-500'
+                  : 'bg-gradient-to-r from-emerald-600 to-teal-500'
               }`}
               style={{ width: `${rmsPct}%` }}
             />
@@ -350,7 +351,7 @@ export const AdminAudioDecibelMonitor: React.FC<AdminAudioDecibelMonitorProps> =
             {hasMeasuredPeak && (
               <div
                 className={`absolute top-0 bottom-0 w-1 ${
-                  isOverload ? 'bg-rose-400' : isNearLimit ? 'bg-amber-300' : 'bg-cyan-300'
+                  isOverload ? 'bg-rose-600' : isNearLimit ? 'bg-amber-600' : 'bg-blue-600'
                 }`}
                 style={{ left: `calc(${Math.min(99.5, holdPct)}% - 2px)` }}
                 title={`Peak Hold: ${meter.maxPeakHoldDbfs.toFixed(1)} dBFS`}
@@ -358,66 +359,66 @@ export const AdminAudioDecibelMonitor: React.FC<AdminAudioDecibelMonitorProps> =
             )}
             {/* Safe Ceiling Guide Line (-2.0 dBFS) */}
             <div
-              className="absolute top-0 bottom-0 w-0.5 bg-white/80"
+              className="absolute top-0 bottom-0 w-0.5 bg-slate-900/70"
               style={{ left: `${safeThresholdPct}%` }}
               title="Batas aman True Peak TOA: -2.0 dBFS"
             />
           </div>
 
-          <div className="flex justify-between text-[10px] font-mono text-slate-400 px-0.5">
+          <div className="flex justify-between text-[10px] font-mono-tabular text-slate-500 px-0.5">
             <span>-60 dB</span>
             <span>-36 dB</span>
             <span>-23 dB (Standar)</span>
             <span>-6 dB</span>
-            <span className="text-amber-300 font-bold">-2 dB (Batas Aman)</span>
-            <span className="text-rose-400 font-bold">0 dB</span>
+            <span className="text-amber-700 font-semibold">-2 dB (Batas Aman)</span>
+            <span className="text-rose-700 font-semibold">0 dB</span>
           </div>
         </div>
 
         {/* Numeric Readouts + Test Volume Slider */}
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 pt-1">
-          <div className="bg-[#08152e] border border-blue-900/70 rounded-lg px-3 py-2">
-            <div className="text-[10px] text-slate-400 uppercase font-bold">RMS Sekarang</div>
-            <div className="text-base font-mono font-black text-cyan-300 mt-0.5">
+          <div className="bg-white border border-slate-200 rounded-lg px-3 py-2.5">
+            <div className="text-[11px] text-slate-500 font-semibold">RMS Sekarang</div>
+            <div className="text-base font-mono-tabular font-bold text-blue-700 mt-0.5">
               {meter.isActive && meter.rmsDbfs > -59.5 ? `${meter.rmsDbfs.toFixed(1)} dBFS` : '--.- dBFS'}
             </div>
           </div>
 
-          <div className="bg-[#08152e] border border-blue-900/70 rounded-lg px-3 py-2">
-            <div className="text-[10px] text-slate-400 uppercase font-bold">Peak Sesaat</div>
+          <div className="bg-white border border-slate-200 rounded-lg px-3 py-2.5">
+            <div className="text-[11px] text-slate-500 font-semibold">Peak Sesaat</div>
             <div
-              className={`text-base font-mono font-black mt-0.5 ${
-                meter.peakDbfs > -2 ? 'text-rose-400' : meter.peakDbfs > -6 ? 'text-amber-300' : 'text-emerald-300'
+              className={`text-base font-mono-tabular font-bold mt-0.5 ${
+                meter.peakDbfs > -2 ? 'text-rose-700' : meter.peakDbfs > -6 ? 'text-amber-700' : 'text-emerald-700'
               }`}
             >
               {meter.isActive && meter.peakDbfs > -59.5 ? `${meter.peakDbfs.toFixed(1)} dBFS` : '--.- dBFS'}
             </div>
           </div>
 
-          <div className="bg-[#08152e] border border-blue-900/70 rounded-lg px-3 py-2">
-            <div className="text-[10px] text-slate-400 uppercase font-bold">Max Peak Hold</div>
+          <div className="bg-white border border-slate-200 rounded-lg px-3 py-2.5">
+            <div className="text-[11px] text-slate-500 font-semibold">Max Peak Hold</div>
             <div
-              className={`text-base font-mono font-black mt-0.5 ${
+              className={`text-base font-mono-tabular font-bold mt-0.5 ${
                 !hasMeasuredPeak
-                  ? 'text-slate-500'
+                  ? 'text-slate-400'
                   : isOverload
-                  ? 'text-rose-400'
+                  ? 'text-rose-700'
                   : isNearLimit
-                  ? 'text-amber-300'
-                  : 'text-emerald-300'
+                  ? 'text-amber-700'
+                  : 'text-emerald-700'
               }`}
             >
               {hasMeasuredPeak ? `${meter.maxPeakHoldDbfs.toFixed(1)} dBFS` : '--.- dBFS'}
             </div>
           </div>
 
-          <div className="bg-[#08152e] border border-blue-900/70 rounded-lg px-3 py-2 flex flex-col justify-between">
-            <div className="flex items-center justify-between text-[10px] text-slate-400 uppercase font-bold">
+          <div className="bg-white border border-slate-200 rounded-lg px-3 py-2.5 flex flex-col justify-between">
+            <div className="flex items-center justify-between text-[11px] text-slate-600 font-semibold">
               <span className="flex items-center gap-1">
-                <Volume2 className="w-3 h-3 text-cyan-400" />
+                <Volume2 className="w-3.5 h-3.5 text-blue-600" />
                 Volume Siaran
               </span>
-              <span className="font-mono tabular-nums text-white">{Math.round(testVolume * 100)}%</span>
+              <span className="font-mono-tabular font-bold text-slate-900">{Math.round(testVolume * 100)}%</span>
             </div>
             <input
               type="range"
@@ -426,7 +427,7 @@ export const AdminAudioDecibelMonitor: React.FC<AdminAudioDecibelMonitorProps> =
               step={1}
               value={Math.round(testVolume * 100)}
               onChange={(e) => onTestVolumeChange(Number(e.target.value) / 100)}
-              className="w-full accent-cyan-400 cursor-pointer mt-1.5"
+              className="w-full accent-blue-600 cursor-pointer mt-1.5"
               title="Atur Volume Siaran PIDS (tersinkron ke seluruh display)"
             />
           </div>
@@ -434,11 +435,11 @@ export const AdminAudioDecibelMonitor: React.FC<AdminAudioDecibelMonitorProps> =
       </div>
 
       {/* Server File Loudness Scanner (LUFS & True Peak Check) */}
-      <div className="bg-[#050e21] border border-blue-900/70 rounded-xl p-3 sm:p-3.5 space-y-3">
-        <div className="flex flex-col md:flex-row md:items-center gap-2.5 justify-between">
+      <div className="bg-slate-50 border border-slate-200/80 rounded-xl p-3.5 space-y-3">
+        <div className="flex flex-col md:flex-row md:items-end gap-2.5 justify-between">
           <div className="flex-1 min-w-0">
-            <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-wider mb-1">
-              Pilih File Audio Database Untuk Cek Desibel / Uji Putar:
+            <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+              Pilih file audio database untuk cek desibel / uji putar
             </label>
             <select
               value={selectedKey}
@@ -446,7 +447,7 @@ export const AdminAudioDecibelMonitor: React.FC<AdminAudioDecibelMonitorProps> =
                 setSelectedKey(e.target.value);
                 setAnalysisError('');
               }}
-              className="w-full bg-[#091834] border border-blue-800 rounded-lg px-3 py-2 text-xs text-white font-medium focus:outline-none focus:border-cyan-400"
+              className="w-full bg-white border border-slate-200 rounded-lg px-3 py-2 text-xs text-slate-900 font-medium focus:outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
             >
               {selectableAudios.length === 0 ? (
                 <option value="">Belum ada file MP3 tersimpan</option>
@@ -460,14 +461,14 @@ export const AdminAudioDecibelMonitor: React.FC<AdminAudioDecibelMonitorProps> =
             </select>
           </div>
 
-          <div className="flex items-center gap-2 flex-wrap pt-1 md:pt-4">
+          <div className="flex items-center gap-2 flex-wrap">
             <button
               type="button"
               onClick={handleAnalyzeSelected}
               disabled={analyzing || selectableAudios.length === 0}
-              className="px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow"
+              className="px-3.5 py-2 rounded-lg bg-white hover:bg-slate-100 border border-slate-200 disabled:opacity-50 text-slate-800 text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap shrink-0"
             >
-              {analyzing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Activity className="w-3.5 h-3.5" />}
+              {analyzing ? <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600" /> : <Activity className="w-3.5 h-3.5 text-blue-600" />}
               <span>{analyzing ? 'Mengukur...' : 'Scan LUFS & Peak File'}</span>
             </button>
 
@@ -475,10 +476,10 @@ export const AdminAudioDecibelMonitor: React.FC<AdminAudioDecibelMonitorProps> =
               type="button"
               onClick={handleTogglePlaySelected}
               disabled={selectableAudios.length === 0}
-              className={`px-3.5 py-2 rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow ${
+              className={`px-3.5 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
                 localPlayingKey === selectedKey
-                  ? 'bg-rose-600 hover:bg-rose-500 text-white'
-                  : 'bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-black'
+                  ? 'bg-rose-600 hover:bg-rose-700 text-white'
+                  : 'bg-blue-600 hover:bg-blue-700 text-white'
               }`}
             >
               {localPlayingKey === selectedKey ? (
@@ -488,8 +489,8 @@ export const AdminAudioDecibelMonitor: React.FC<AdminAudioDecibelMonitorProps> =
                 </>
               ) : (
                 <>
-                  <Play className="w-3.5 h-3.5 fill-slate-950" />
-                  <span>Putar & Pantau Live</span>
+                  <Play className="w-3.5 h-3.5 fill-white" />
+                  <span>Putar &amp; Pantau Live</span>
                 </>
               )}
             </button>
@@ -497,50 +498,50 @@ export const AdminAudioDecibelMonitor: React.FC<AdminAudioDecibelMonitorProps> =
         </div>
 
         {analysisError && (
-          <div className="text-xs text-rose-300 bg-rose-950/50 border border-rose-800 rounded-lg px-3 py-2">
+          <div className="text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2 font-medium">
             {analysisError}
           </div>
         )}
 
         {analysis && (
-          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 pt-1 border-t border-blue-900/60">
-            <div className="bg-[#091834] rounded-lg px-2.5 py-2 border border-blue-900/60">
-              <div className="text-[10px] text-slate-400">Integrated (I)</div>
-              <div className="text-sm font-mono font-black text-cyan-300">
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 pt-2 border-t border-slate-200">
+            <div className="bg-white rounded-lg px-3 py-2 border border-slate-200">
+              <div className="text-[11px] text-slate-500">Integrated (I)</div>
+              <div className="text-sm font-mono-tabular font-bold text-blue-700 mt-0.5">
                 {analysis.integratedLufs !== null ? `${analysis.integratedLufs} LUFS` : '-'}
               </div>
             </div>
-            <div className="bg-[#091834] rounded-lg px-2.5 py-2 border border-blue-900/60">
-              <div className="text-[10px] text-slate-400">True Peak</div>
+            <div className="bg-white rounded-lg px-3 py-2 border border-slate-200">
+              <div className="text-[11px] text-slate-500">True Peak</div>
               <div
-                className={`text-sm font-mono font-black ${
-                  (analysis.truePeakDbfs ?? 0) > -2 ? 'text-rose-400' : 'text-emerald-300'
+                className={`text-sm font-mono-tabular font-bold mt-0.5 ${
+                  (analysis.truePeakDbfs ?? 0) > -2 ? 'text-rose-700' : 'text-emerald-700'
                 }`}
               >
                 {analysis.truePeakDbfs !== null ? `${analysis.truePeakDbfs} dBFS` : '-'}
               </div>
             </div>
-            <div className="bg-[#091834] rounded-lg px-2.5 py-2 border border-blue-900/60">
-              <div className="text-[10px] text-slate-400">Max Momentary</div>
-              <div className="text-sm font-mono font-black text-white">
+            <div className="bg-white rounded-lg px-3 py-2 border border-slate-200">
+              <div className="text-[11px] text-slate-500">Max Momentary</div>
+              <div className="text-sm font-mono-tabular font-bold text-slate-900 mt-0.5">
                 {analysis.momentaryMaxLufs !== null ? `${analysis.momentaryMaxLufs} LUFS` : '-'}
               </div>
             </div>
-            <div className="bg-[#091834] rounded-lg px-2.5 py-2 border border-blue-900/60">
-              <div className="text-[10px] text-slate-400">Dinamika (LRA)</div>
-              <div className="text-sm font-mono font-black text-amber-200">
+            <div className="bg-white rounded-lg px-3 py-2 border border-slate-200">
+              <div className="text-[11px] text-slate-500">Dinamika (LRA)</div>
+              <div className="text-sm font-mono-tabular font-bold text-slate-800 mt-0.5">
                 {analysis.lraLu !== null ? `${analysis.lraLu} LU` : '-'}
               </div>
             </div>
-            <div className="bg-[#091834] rounded-lg px-2.5 py-2 border border-blue-900/60 col-span-2 sm:col-span-1 flex flex-col justify-center">
-              <div className="text-[10px] text-slate-400">Status File</div>
+            <div className="bg-white rounded-lg px-3 py-2 border border-slate-200 col-span-2 sm:col-span-1 flex flex-col justify-center">
+              <div className="text-[11px] text-slate-500">Status File</div>
               {(analysis.truePeakDbfs ?? 0) <= -2 ? (
-                <div className="text-xs font-black text-emerald-300 flex items-center gap-1 mt-0.5">
-                  <CheckCircle className="w-3.5 h-3.5 text-emerald-400" />
-                  <span>Asli • Peak Aman</span>
+                <div className="text-xs font-bold text-emerald-700 flex items-center gap-1 mt-0.5">
+                  <CheckCircle className="w-3.5 h-3.5 text-emerald-600" />
+                  <span>Peak Aman</span>
                 </div>
               ) : (
-                <div className="text-xs font-bold text-amber-300 mt-0.5">Peak &gt; -2 dBFS</div>
+                <div className="text-xs font-bold text-amber-700 mt-0.5">Peak &gt; -2 dBFS</div>
               )}
             </div>
           </div>

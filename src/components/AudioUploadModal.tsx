@@ -683,30 +683,31 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
     Boolean(previewAudioUrl) || (selectedLang === 'en' ? currentSlotHasEnAudio : currentSlotHasIdAudio);
 
   return (
-    <div className="fixed inset-0 z-50 bg-[#060c1c]/90 backdrop-blur-md flex items-end sm:items-center justify-center p-0 sm:p-4 overflow-y-auto">
-      <div className="bg-gradient-to-b from-[#0e2247] to-[#071329] border-t-2 sm:border-2 border-blue-500/90 rounded-t-3xl sm:rounded-2xl max-w-2xl w-full max-h-[92dvh] sm:max-h-[90vh] flex flex-col shadow-2xl relative text-white my-0 sm:my-8 overflow-hidden">
+    <div className="fixed inset-0 z-50 bg-slate-900/45 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4 overflow-y-auto">
+      <div className="bg-white border border-slate-200 rounded-t-3xl sm:rounded-2xl max-w-2xl w-full max-h-[92dvh] sm:max-h-[90vh] flex flex-col shadow-2xl relative text-slate-900 my-0 sm:my-8 overflow-hidden">
         
         {/* Mobile Drag Indicator Handle */}
-        <div className="pt-2.5 pb-1 flex justify-center sm:hidden flex-shrink-0 bg-[#0e2247]">
-          <div className="w-12 h-1.5 bg-blue-400/40 rounded-full" />
+        <div className="pt-2.5 pb-1 flex justify-center sm:hidden flex-shrink-0 bg-white">
+          <div className="w-12 h-1.5 bg-slate-300 rounded-full" />
         </div>
 
         {/* Sticky Header */}
-        <div className="flex items-center justify-between border-b border-blue-800/80 px-3.5 py-2.5 sm:px-6 sm:py-4 bg-[#0e2247]/95 backdrop-blur-md flex-shrink-0 z-10">
+        <div className="flex items-center justify-between border-b border-slate-200 px-3.5 py-2.5 sm:px-6 sm:py-4 bg-white flex-shrink-0 z-10">
           <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
-            <div className="w-9 h-9 sm:w-11 sm:h-11 rounded-xl bg-blue-600 flex items-center justify-center border border-blue-400/40 shadow-md flex-shrink-0">
-              <FileAudio className="w-4 h-4 sm:w-6 sm:h-6 text-white" />
+            <div className="w-9 h-9 sm:w-11 sm:h-11 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center border border-blue-200 flex-shrink-0">
+              <FileAudio className="w-4 h-4 sm:w-6 sm:h-6" />
             </div>
             <div className="min-w-0">
               <div className="flex items-center gap-1.5 flex-wrap">
-                <span className="text-[9px] sm:text-[10px] font-black bg-cyan-500/20 text-cyan-300 border border-cyan-500/40 px-1.5 py-0.2 rounded uppercase">
-                  AUDIO MP3 STASIUN
+                <span className="text-[10px] font-bold text-blue-700 uppercase tracking-wider">
+                  Audio MP3 Stasiun
                 </span>
-                <span className="text-[10px] sm:text-xs text-blue-200 font-mono">
+                <span className="text-slate-300">·</span>
+                <span className="text-[11px] sm:text-xs text-slate-600 font-mono-tabular">
                   Berangkat: {schedule.departureTime} WIB
                 </span>
               </div>
-              <h3 className="text-sm sm:text-lg font-black text-white truncate mt-0.5">
+              <h3 className="text-sm sm:text-lg font-extrabold text-slate-900 truncate mt-0.5">
                 {schedule.whooshTrainNo} • {schedule.feederTrainNo}
               </h3>
             </div>
@@ -714,7 +715,7 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
 
           <button
             onClick={onClose}
-            className="text-slate-400 hover:text-white p-2 rounded-xl hover:bg-blue-900/80 transition-colors cursor-pointer flex-shrink-0"
+            className="text-slate-400 hover:text-slate-700 p-2 rounded-xl hover:bg-slate-100 transition-colors cursor-pointer flex-shrink-0"
             title="Tutup Modal"
             aria-label="Tutup"
           >
@@ -723,12 +724,12 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
         </div>
 
         {/* Scrollable Modal Content */}
-        <div className="flex-1 overflow-y-auto px-3.5 py-3 sm:px-6 sm:py-4 space-y-3.5 sm:space-y-4">
+        <div className="flex-1 overflow-y-auto px-3.5 py-3 sm:px-6 sm:py-4 space-y-3.5 sm:space-y-4 bg-slate-50/60">
           
-          {/* Slot Selector: Standard 3 Slots + Custom Slots + Add Button */}
+          {/* Slot Selector: Standard Slots + Custom Slots + Add Button */}
           <div>
             <div className="flex items-center justify-between gap-2 mb-2">
-              <label className="text-xs font-bold text-blue-200 truncate">
+              <label className="text-xs font-bold text-slate-700 truncate">
                 Pilih Waktu Pengumuman MP3:
               </label>
               <button
@@ -741,44 +742,44 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
                   setCustomLabel('5 Menit Sebelum Keberangkatan');
                   setPreviewAudioUrl('');
                 }}
-                className="text-[11px] sm:text-xs font-bold text-cyan-300 hover:text-white bg-cyan-950/80 hover:bg-cyan-900 border border-cyan-500/80 px-2.5 py-1 rounded-lg flex items-center gap-1 transition-all shadow-sm flex-shrink-0 cursor-pointer"
+                className="text-[11px] sm:text-xs font-semibold text-blue-700 hover:text-blue-800 bg-blue-50 hover:bg-blue-100 border border-blue-200 px-2.5 py-1 rounded-lg flex items-center gap-1 transition-colors flex-shrink-0 cursor-pointer whitespace-nowrap"
               >
                 <Plus className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">+ Tambah Waktu MP3 Baru</span>
-                <span className="sm:hidden">+ Waktu Baru</span>
+                <span className="hidden sm:inline">Tambah Waktu MP3 Baru</span>
+                <span className="sm:hidden">Waktu Baru</span>
               </button>
             </div>
 
             {/* Grid of Slots: 2 Columns on both Mobile & Desktop */}
-            <div className="grid grid-cols-2 gap-1.5 sm:gap-2.5 mb-2">
+            <div className="grid grid-cols-2 gap-2 sm:gap-2.5 mb-2">
               {/* Slot 1: 2 Mnt Sebelum Buka */}
               <button
                 type="button"
                 onClick={() => setSelectedSlot('pre_open')}
-                className={`p-2 sm:p-2.5 rounded-xl border text-left transition-all relative flex flex-col justify-between cursor-pointer ${
+                className={`p-2.5 sm:p-3 rounded-xl border text-left transition-all relative flex flex-col justify-between cursor-pointer ${
                   selectedSlot === 'pre_open'
-                    ? 'bg-cyan-950/90 border-cyan-400 ring-2 ring-cyan-500/60 shadow-lg'
-                    : 'bg-[#06142e] border-blue-900/80 hover:border-blue-700 opacity-80'
+                    ? 'bg-blue-50/70 border-blue-600 ring-2 ring-blue-600/15 shadow-xs'
+                    : 'bg-white border-slate-200 hover:border-slate-300'
                 }`}
               >
                 <div className="flex items-center justify-between gap-1 mb-1">
-                  <Clock className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-cyan-400 flex-shrink-0" />
-                  <div className="flex items-center gap-0.5">
+                  <Clock className={`w-3.5 h-3.5 sm:w-4 sm:h-4 flex-shrink-0 ${selectedSlot === 'pre_open' ? 'text-blue-600' : 'text-slate-400'}`} />
+                  <div className="flex items-center gap-1">
                     <span
-                      className={`text-[8px] sm:text-[9px] px-1 py-0.2 rounded font-mono font-bold ${
+                      className={`text-[9px] px-1.5 py-0.5 rounded font-mono-tabular font-bold ${
                         hasPreOpenAudioId
-                          ? 'bg-emerald-950 text-emerald-300 border border-emerald-500/80'
-                          : 'bg-slate-900 text-slate-500 border border-slate-700'
+                          ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                          : 'bg-slate-100 text-slate-400 border border-slate-200'
                       }`}
                       title={hasPreOpenAudioId ? 'Audio Indonesia Tersedia' : 'Audio Indonesia Belum Ada'}
                     >
                       ID
                     </span>
                     <span
-                      className={`text-[8px] sm:text-[9px] px-1 py-0.2 rounded font-mono font-bold ${
+                      className={`text-[9px] px-1.5 py-0.5 rounded font-mono-tabular font-bold ${
                         hasPreOpenAudioEn
-                          ? 'bg-cyan-950 text-cyan-300 border border-cyan-500/80'
-                          : 'bg-slate-900 text-slate-500 border border-slate-700'
+                          ? 'bg-blue-50 text-blue-700 border border-blue-200'
+                          : 'bg-slate-100 text-slate-400 border border-slate-200'
                       }`}
                       title={hasPreOpenAudioEn ? 'English Audio Ready' : 'English Audio Not Set'}
                     >
@@ -787,11 +788,11 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
                   </div>
                 </div>
                 <div>
-                  <div className="font-black text-[11px] sm:text-xs text-white leading-tight">
+                  <div className="font-bold text-xs text-slate-900 leading-tight">
                     <span className="sm:hidden">2m Buka</span>
                     <span className="hidden sm:inline">2 Mnt Sblm Buka</span>
                   </div>
-                  <div className="text-[9px] sm:text-[10px] text-cyan-300/90 font-mono mt-0.5 truncate">
+                  <div className="text-[10px] text-slate-500 font-mono-tabular mt-0.5 truncate">
                     {trainInfo.checkingStartTime} (-2m)
                   </div>
                 </div>
@@ -801,30 +802,30 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
               <button
                 type="button"
                 onClick={() => setSelectedSlot('gate_open')}
-                className={`p-2 sm:p-2.5 rounded-xl border text-left transition-all relative flex flex-col justify-between cursor-pointer ${
+                className={`p-2.5 sm:p-3 rounded-xl border text-left transition-all relative flex flex-col justify-between cursor-pointer ${
                   selectedSlot === 'gate_open'
-                    ? 'bg-emerald-950/90 border-emerald-400 ring-2 ring-emerald-500/60 shadow-lg'
-                    : 'bg-[#06142e] border-blue-900/80 hover:border-blue-700 opacity-80'
+                    ? 'bg-emerald-50/70 border-emerald-600 ring-2 ring-emerald-600/15 shadow-xs'
+                    : 'bg-white border-slate-200 hover:border-slate-300'
                 }`}
               >
                 <div className="flex items-center justify-between gap-1 mb-1">
-                  <DoorOpen className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-emerald-400 flex-shrink-0" />
-                  <div className="flex items-center gap-0.5">
+                  <DoorOpen className={`w-3.5 h-3.5 sm:w-4 sm:h-4 flex-shrink-0 ${selectedSlot === 'gate_open' ? 'text-emerald-600' : 'text-slate-400'}`} />
+                  <div className="flex items-center gap-1">
                     <span
-                      className={`text-[8px] sm:text-[9px] px-1 py-0.2 rounded font-mono font-bold ${
+                      className={`text-[9px] px-1.5 py-0.5 rounded font-mono-tabular font-bold ${
                         hasGateOpenAudioId
-                          ? 'bg-emerald-950 text-emerald-300 border border-emerald-500/80'
-                          : 'bg-slate-900 text-slate-500 border border-slate-700'
+                          ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                          : 'bg-slate-100 text-slate-400 border border-slate-200'
                       }`}
                       title={hasGateOpenAudioId ? 'Audio Indonesia Tersedia' : 'Audio Indonesia Belum Ada'}
                     >
                       ID
                     </span>
                     <span
-                      className={`text-[8px] sm:text-[9px] px-1 py-0.2 rounded font-mono font-bold ${
+                      className={`text-[9px] px-1.5 py-0.5 rounded font-mono-tabular font-bold ${
                         hasGateOpenAudioEn
-                          ? 'bg-cyan-950 text-cyan-300 border border-cyan-500/80'
-                          : 'bg-slate-900 text-slate-500 border border-slate-700'
+                          ? 'bg-blue-50 text-blue-700 border border-blue-200'
+                          : 'bg-slate-100 text-slate-400 border border-slate-200'
                       }`}
                       title={hasGateOpenAudioEn ? 'English Audio Ready' : 'English Audio Not Set'}
                     >
@@ -833,11 +834,11 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
                   </div>
                 </div>
                 <div>
-                  <div className="font-black text-[11px] sm:text-xs text-white leading-tight">
+                  <div className="font-bold text-xs text-slate-900 leading-tight">
                     <span className="sm:hidden">Gate Buka</span>
                     <span className="hidden sm:inline">Saat Gate Dibuka</span>
                   </div>
-                  <div className="text-[9px] sm:text-[10px] text-emerald-300/90 font-mono mt-0.5 truncate">
+                  <div className="text-[10px] text-slate-500 font-mono-tabular mt-0.5 truncate">
                     {trainInfo.checkingStartTime} WIB
                   </div>
                 </div>
@@ -846,9 +847,9 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
 
             {/* Custom MP3 Slots List (If any exist) */}
             {customAlertsList.length > 0 && (
-              <div className="mt-2.5 pt-2 border-t border-blue-900/60">
-                <div className="text-[11px] font-bold text-blue-300 mb-1.5 flex items-center gap-1.5">
-                  <Sparkles className="w-3.5 h-3.5 text-yellow-400" />
+              <div className="mt-2.5 pt-2.5 border-t border-slate-200">
+                <div className="text-[11px] font-bold text-slate-600 mb-1.5 flex items-center gap-1.5">
+                  <Sparkles className="w-3.5 h-3.5 text-blue-600" />
                   <span>Waktu Pemicu MP3 Kustom Terpasang:</span>
                 </div>
                 <div className="flex flex-wrap gap-1.5 sm:gap-2">
@@ -865,28 +866,28 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
                         onClick={() => setSelectedSlot(`custom_${alert.id}`)}
                         className={`text-xs px-2.5 py-1.5 rounded-xl border font-semibold flex items-center gap-1.5 transition-all cursor-pointer ${
                           isSelected
-                            ? 'bg-cyan-900 text-white border-cyan-400 ring-2 ring-cyan-500/50 shadow'
-                            : 'bg-[#06142e] text-blue-200 border-blue-800 hover:border-cyan-500'
+                            ? 'bg-blue-50 text-blue-900 border-blue-600 ring-2 ring-blue-600/15'
+                            : 'bg-white text-slate-700 border-slate-200 hover:border-slate-300'
                         }`}
                       >
                         <div className="flex items-center gap-0.5">
                           <span
                             className={`text-[8px] px-1 py-0.2 rounded font-mono font-bold ${
-                              hasMp3Id ? 'bg-emerald-950 text-emerald-300 border border-emerald-500' : 'bg-slate-900 text-slate-500 border border-slate-700'
+                              hasMp3Id ? 'bg-emerald-50 text-emerald-700 border border-emerald-200' : 'bg-slate-100 text-slate-400 border border-slate-200'
                             }`}
                           >
                             ID
                           </span>
                           <span
                             className={`text-[8px] px-1 py-0.2 rounded font-mono font-bold ${
-                              hasMp3En ? 'bg-cyan-950 text-cyan-300 border border-cyan-500' : 'bg-slate-900 text-slate-500 border border-slate-700'
+                              hasMp3En ? 'bg-blue-50 text-blue-700 border border-blue-200' : 'bg-slate-100 text-slate-400 border border-slate-200'
                             }`}
                           >
                             EN
                           </span>
                         </div>
                         <span className="truncate max-w-[120px] sm:max-w-none">{alert.label}</span>
-                        <span className="font-mono text-[10px] bg-black/40 px-1 py-0.5 rounded text-cyan-300">
+                        <span className="font-mono-tabular text-[10px] bg-slate-100 px-1.5 py-0.5 rounded text-slate-700">
                           {triggerInfo.triggerTimeStr} WIB
                         </span>
                       </button>
@@ -899,22 +900,22 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
 
           {/* SECTION A: FORM TO ADD NEW CUSTOM MP3 TIME */}
           {selectedSlot === 'new_custom' ? (
-            <div className="bg-[#050f24] border-2 border-cyan-500/80 rounded-2xl p-3 sm:p-4 shadow-xl">
-              <div className="flex items-center justify-between mb-2.5 border-b border-blue-800/80 pb-2">
+            <div className="bg-white border border-blue-200 rounded-2xl p-3.5 sm:p-4 shadow-xs">
+              <div className="flex items-center justify-between mb-2.5 border-b border-slate-200 pb-2">
                 <div className="flex items-center gap-2">
-                  <Sparkles className="w-4 h-4 text-cyan-400 flex-shrink-0" />
-                  <h4 className="text-xs sm:text-sm font-bold text-white">
+                  <Sparkles className="w-4 h-4 text-blue-600 flex-shrink-0" />
+                  <h4 className="text-xs sm:text-sm font-bold text-slate-900">
                     Konfigurasi Waktu MP3 Baru
                   </h4>
                 </div>
-                <span className="text-[9px] sm:text-[10px] font-mono bg-cyan-950 text-cyan-300 border border-cyan-600 px-1.5 py-0.5 rounded">
+                <span className="text-[10px] font-mono bg-blue-50 text-blue-700 border border-blue-200 px-2 py-0.5 rounded-md font-semibold">
                   Pemicu Otomatis
                 </span>
               </div>
 
               {/* Presets */}
               <div className="mb-3">
-                <label className="text-xs font-bold text-blue-200 block mb-1.5">
+                <label className="text-xs font-bold text-slate-700 block mb-1.5">
                   Pilih Preset Waktu:
                 </label>
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 sm:gap-2">
@@ -925,12 +926,12 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
                       onClick={() => handleSelectPreset(idx)}
                       className={`p-2 rounded-xl border text-left transition-all text-xs cursor-pointer ${
                         selectedPresetIdx === idx
-                          ? 'bg-cyan-950 border-cyan-400 text-white font-bold ring-1 ring-cyan-400'
-                          : 'bg-[#06142e] border-blue-900/80 text-blue-200 hover:border-blue-700'
+                          ? 'bg-blue-50 border-blue-600 text-blue-900 font-bold ring-1 ring-blue-600/20'
+                          : 'bg-slate-50 border-slate-200 text-slate-700 hover:border-slate-300'
                       }`}
                     >
-                      <div className="font-black text-cyan-300">{preset.offsetMinutes} Mnt</div>
-                      <div className="text-[9px] sm:text-[10px] text-slate-300 leading-tight mt-0.5 truncate">
+                      <div className="font-extrabold text-blue-700">{preset.offsetMinutes} Mnt</div>
+                      <div className="text-[10px] text-slate-500 leading-tight mt-0.5 truncate">
                         {preset.relativeTo === 'departure' ? 'Sblm Berangkat' : 'Sblm Gate Tutup'}
                       </div>
                     </button>
@@ -941,7 +942,7 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
               {/* Custom Input Details */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 sm:gap-3 mb-3">
                 <div>
-                  <label className="text-xs font-bold text-blue-200 block mb-1">
+                  <label className="text-xs font-bold text-slate-700 block mb-1">
                     Waktu Menit Pemicu:
                   </label>
                   <div className="flex items-center gap-2">
@@ -956,7 +957,7 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
                         setSelectedPresetIdx('custom');
                         setCustomLabel(`${val} Menit Sebelum ${customRelativeTo === 'departure' ? 'Keberangkatan' : customRelativeTo === 'gate_open' ? 'Gate Dibuka' : 'Gate Ditutup'}`);
                       }}
-                      className="w-16 sm:w-20 bg-[#071329] border border-blue-800 rounded-xl px-2.5 py-2 text-white font-mono font-bold text-sm focus:outline-none focus:border-cyan-400 text-center"
+                      className="w-16 sm:w-20 bg-slate-50 border border-slate-300 rounded-xl px-2.5 py-2 text-slate-900 font-mono-tabular font-bold text-sm focus:outline-none focus:border-blue-600 focus:bg-white text-center"
                     />
                     <select
                       value={customRelativeTo}
@@ -966,7 +967,7 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
                         setSelectedPresetIdx('custom');
                         setCustomLabel(`${customOffsetMinutes} Menit Sebelum ${rel === 'departure' ? 'Keberangkatan' : rel === 'gate_open' ? 'Gate Dibuka' : 'Gate Ditutup'}`);
                       }}
-                      className="flex-1 bg-[#071329] border border-blue-800 rounded-xl px-2.5 py-2 text-white text-xs focus:outline-none focus:border-cyan-400 cursor-pointer"
+                      className="flex-1 bg-slate-50 border border-slate-300 rounded-xl px-2.5 py-2 text-slate-900 text-xs font-medium focus:outline-none focus:border-blue-600 focus:bg-white cursor-pointer"
                     >
                       <option value="departure">Menit Sebelum Berangkat</option>
                       <option value="gate_open">Menit Sebelum Gate Buka</option>
@@ -976,7 +977,7 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
                 </div>
 
                 <div>
-                  <label className="text-xs font-bold text-blue-200 block mb-1">
+                  <label className="text-xs font-bold text-slate-700 block mb-1">
                     Label Pengumuman:
                   </label>
                   <input
@@ -984,50 +985,50 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
                     value={customLabel}
                     onChange={(e) => setCustomLabel(e.target.value)}
                     placeholder="Contoh: 5 Menit Sebelum Keberangkatan"
-                    className="w-full bg-[#071329] border border-blue-800 rounded-xl px-3 py-2 text-white text-xs focus:outline-none focus:border-cyan-400"
+                    className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-slate-900 text-xs focus:outline-none focus:border-blue-600 focus:bg-white"
                   />
                 </div>
               </div>
 
               {/* Calculated Timing Banner */}
-              <div className="bg-[#030919] border border-cyan-500/40 rounded-xl p-2 sm:p-2.5 flex items-center justify-between gap-2 text-xs mb-3">
+              <div className="bg-slate-50 border border-slate-200 rounded-xl p-2 sm:p-2.5 flex items-center justify-between gap-2 text-xs mb-3">
                 <div className="flex items-center gap-1.5 min-w-0">
-                  <Clock className="w-3.5 h-3.5 text-cyan-400 flex-shrink-0" />
-                  <span className="text-blue-200 truncate">
-                    Target: <strong>{schedule.whooshTrainNo}</strong> ({schedule.departureTime} WIB)
+                  <Clock className="w-3.5 h-3.5 text-blue-600 flex-shrink-0" />
+                  <span className="text-slate-600 truncate">
+                    Target: <strong className="text-slate-900">{schedule.whooshTrainNo}</strong> ({schedule.departureTime} WIB)
                   </span>
                 </div>
-                <div className="font-mono font-black text-cyan-300 bg-cyan-950/80 px-2 py-0.5 rounded-lg border border-cyan-500/60 flex-shrink-0 text-xs">
+                <div className="font-mono-tabular font-bold text-blue-700 bg-blue-50 px-2 py-0.5 rounded-lg border border-blue-200 flex-shrink-0 text-xs">
                   {newAlertCalc.triggerTimeStr} WIB
                 </div>
               </div>
 
               {/* Option to apply to all trains */}
-              <label className="flex items-center gap-2 text-xs text-blue-200 cursor-pointer p-1">
+              <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer p-1">
                 <input
                   type="checkbox"
                   checked={applyToAllTrains}
                   onChange={(e) => setApplyToAllTrains(e.target.checked)}
-                  className="w-4 h-4 rounded text-cyan-500 focus:ring-cyan-400 bg-[#071329] border-blue-700"
+                  className="w-4 h-4 rounded text-blue-600 focus:ring-blue-500 border-slate-300"
                 />
-                <span className="font-semibold text-white text-[11px] sm:text-xs">
+                <span className="font-semibold text-slate-800 text-[11px] sm:text-xs">
                   Terapkan waktu MP3 & audio ini ke semua 31 jadwal KA Feeder
                 </span>
               </label>
             </div>
           ) : (
             /* SECTION B: ACTIVE SLOT SUMMARY */
-            <div className="bg-[#050f24] border border-blue-800/80 rounded-xl p-2.5 sm:p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 overflow-hidden">
+            <div className="bg-white border border-slate-200 rounded-xl p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 overflow-hidden">
               <div className="min-w-0 flex-1">
-                <div className="text-[9px] sm:text-[10px] uppercase font-bold text-blue-300 tracking-wider">
+                <div className="text-[10px] uppercase font-bold text-slate-500 tracking-wider">
                   Target Audio ({slotTitle}):
                 </div>
-                <div className="font-mono text-cyan-300 font-bold text-xs sm:text-sm mt-0.5 flex items-center gap-1.5 truncate">
-                  <span className={previewAudioUrl ? 'text-emerald-400' : 'text-slate-500'}>●</span>
+                <div className="font-mono text-blue-700 font-bold text-xs sm:text-sm mt-0.5 flex items-center gap-1.5 truncate">
+                  <span className={previewAudioUrl ? 'text-emerald-600' : 'text-slate-400'}>●</span>
                   <span className="truncate">{targetFileName}</span>
                 </div>
               </div>
-              <div className="text-[10px] sm:text-[11px] bg-blue-900/60 text-blue-200 border border-blue-700 px-2.5 py-1 rounded-lg break-words leading-tight max-w-full self-start sm:self-center">
+              <div className="text-[11px] bg-slate-100 text-slate-700 border border-slate-200 px-2.5 py-1 rounded-lg break-words leading-tight max-w-full self-start sm:self-center">
                 {slotDescription}
               </div>
             </div>
@@ -1035,66 +1036,64 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
 
           {/* Upload Progress Bar Card */}
           {(saving || isReadingFile) && (
-            <div className="bg-[#040f26] border-2 border-cyan-400 rounded-2xl p-3.5 sm:p-4 shadow-[0_0_35px_rgba(6,182,212,0.35)] animate-in fade-in zoom-in-95 duration-200">
+            <div className="bg-white border border-blue-300 rounded-2xl p-3.5 sm:p-4 shadow-sm">
               <div className="flex items-center justify-between gap-3 mb-2.5">
                 <div className="flex items-center gap-2.5 min-w-0">
-                  <Loader2 className="w-5 h-5 text-cyan-400 animate-spin flex-shrink-0" />
+                  <Loader2 className="w-5 h-5 text-blue-600 animate-spin flex-shrink-0" />
                   <div className="min-w-0">
-                    <div className="text-xs font-black text-white flex items-center gap-2">
+                    <div className="text-xs font-extrabold text-slate-900 flex items-center gap-2">
                       <span>{isReadingFile ? 'Membaca File Audio...' : 'Mengunggah & Menyinkronkan Audio...'}</span>
                     </div>
-                    <p className="text-[11px] text-cyan-300 font-medium truncate mt-0.5">
-                      {uploadStepText || 'Memproses chunk data audio ke cloud...'}
+                    <p className="text-[11px] text-blue-700 font-medium truncate mt-0.5">
+                      {uploadStepText || 'Memproses chunk data audio ke server...'}
                     </p>
                   </div>
                 </div>
-                <div className="font-mono text-base font-black text-cyan-300 bg-cyan-950 border border-cyan-500/60 px-3 py-1 rounded-xl shadow-inner flex-shrink-0">
+                <div className="font-mono-tabular text-base font-extrabold text-blue-700 bg-blue-50 border border-blue-200 px-3 py-1 rounded-xl flex-shrink-0">
                   {uploadProgress}%
                 </div>
               </div>
 
-              {/* Progress Track & Animated Bar */}
-              <div className="w-full h-3.5 bg-slate-950 rounded-full overflow-hidden p-0.5 border border-cyan-500/40 relative">
+              {/* Progress Track & Bar */}
+              <div className="w-full h-3 bg-slate-100 rounded-full overflow-hidden border border-slate-200 relative">
                 <div
-                  className="h-full bg-gradient-to-r from-cyan-500 via-indigo-500 to-emerald-400 rounded-full transition-all duration-300 shadow-[0_0_15px_rgba(6,182,212,0.8)] relative overflow-hidden"
+                  className="h-full bg-gradient-to-r from-blue-600 to-emerald-500 rounded-full transition-all duration-300"
                   style={{ width: `${Math.max(6, Math.min(100, uploadProgress))}%` }}
-                >
-                  <div className="absolute inset-0 bg-[linear-gradient(45deg,rgba(255,255,255,0.3)_25%,transparent_25%,transparent_50%,rgba(255,255,255,0.3)_50%,rgba(255,255,255,0.3)_75%,transparent_75%,transparent)] bg-[length:24px_24px] animate-[pulse_1.5s_infinite]" />
-                </div>
+                />
               </div>
 
-              <div className="flex items-center justify-between mt-2 text-[10px] text-blue-300/80">
-                <span>Sinkronisasi otomatis ke cloud & database stasiun</span>
-                <span className="font-semibold text-amber-300">Mohon tunggu sebentar...</span>
+              <div className="flex items-center justify-between mt-2 text-[11px] text-slate-500">
+                <span>Sinkronisasi otomatis ke database stasiun</span>
+                <span className="font-semibold text-amber-700">Mohon tunggu sebentar...</span>
               </div>
             </div>
           )}
 
           {errorMessage && (
-            <div className="p-3 rounded-xl bg-rose-950/80 border border-rose-600 text-rose-200 text-xs flex items-start gap-2">
-              <AlertTriangle className="w-4 h-4 flex-shrink-0 text-rose-400 mt-0.5" />
+            <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 flex-shrink-0 text-rose-600 mt-0.5" />
               <span>{errorMessage}</span>
             </div>
           )}
 
           {successMessage && (
-            <div className="p-3 rounded-xl bg-emerald-950/80 border border-emerald-600 text-emerald-200 text-xs flex items-start gap-2">
-              <CheckCircle className="w-4 h-4 flex-shrink-0 text-emerald-400 mt-0.5" />
+            <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs flex items-start gap-2">
+              <CheckCircle className="w-4 h-4 flex-shrink-0 text-emerald-600 mt-0.5" />
               <span>{successMessage}</span>
             </div>
           )}
 
           {/* Language Selector: Bahasa Indonesia (ID) & Bahasa Inggris (EN) */}
-          <div className="bg-[#050f24] border border-blue-800/80 rounded-2xl p-3 sm:p-3.5 shadow-md">
+          <div className="bg-white border border-slate-200 rounded-2xl p-3 sm:p-3.5">
             <div className="flex items-center justify-between gap-1.5 mb-2">
               <div className="flex items-center gap-1.5">
-                <Globe className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-cyan-400 flex-shrink-0" />
-                <span className="text-xs font-bold text-white">
+                <Globe className="w-4 h-4 text-blue-600 flex-shrink-0" />
+                <span className="text-xs font-bold text-slate-900">
                   Bahasa Audio MP3:
                 </span>
               </div>
-              <span className="text-[9px] sm:text-[10px] text-cyan-300/80 font-medium truncate">
-                🇮🇩 ID ➔ Jeda 1.5s ➔ 🇬🇧 EN
+              <span className="text-[10px] text-slate-500 font-medium truncate">
+                ID ➔ Jeda 1.5s ➔ EN
               </span>
             </div>
 
@@ -1104,26 +1103,26 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
                 onClick={() => setSelectedLang('id')}
                 className={`p-2.5 sm:p-3 rounded-xl border text-left transition-all relative cursor-pointer ${
                   selectedLang === 'id'
-                    ? 'bg-gradient-to-r from-blue-900 to-indigo-950 border-cyan-400 ring-2 ring-cyan-500/50 shadow-lg'
-                    : 'bg-[#06142e] border-blue-900/80 text-slate-300 hover:text-white hover:border-blue-700'
+                    ? 'bg-blue-50/70 border-blue-600 ring-2 ring-blue-600/15'
+                    : 'bg-slate-50 border-slate-200 text-slate-700 hover:border-slate-300'
                 }`}
               >
                 <div className="flex items-center justify-between mb-0.5">
                   <div className="flex items-center gap-1.5">
                     <span className="text-base sm:text-lg">🇮🇩</span>
-                    <span className="text-xs font-bold text-white">Indonesia</span>
+                    <span className="text-xs font-bold text-slate-900">Indonesia</span>
                   </div>
                   <span
-                    className={`text-[8px] sm:text-[9px] px-1.5 py-0.2 rounded-full font-mono font-bold ${
+                    className={`text-[9px] px-1.5 py-0.5 rounded-md font-mono font-bold ${
                       currentSlotHasIdAudio
-                        ? 'bg-emerald-950 text-emerald-300 border border-emerald-500'
-                        : 'bg-slate-800 text-slate-400 border border-slate-700'
+                        ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                        : 'bg-slate-100 text-slate-500 border border-slate-200'
                     }`}
                   >
-                    {currentSlotHasIdAudio ? '● Ada' : 'Kosong'}
+                    {currentSlotHasIdAudio ? 'Ada' : 'Kosong'}
                   </span>
                 </div>
-                <div className="text-[10px] text-slate-300 pl-6 sm:pl-7 truncate">
+                <div className="text-[10px] text-slate-500 pl-6 sm:pl-7 truncate">
                   Pengumuman utama
                 </div>
               </button>
@@ -1133,26 +1132,26 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
                 onClick={() => setSelectedLang('en')}
                 className={`p-2.5 sm:p-3 rounded-xl border text-left transition-all relative cursor-pointer ${
                   selectedLang === 'en'
-                    ? 'bg-gradient-to-r from-blue-900 to-indigo-950 border-cyan-400 ring-2 ring-cyan-500/50 shadow-lg'
-                    : 'bg-[#06142e] border-blue-900/80 text-slate-300 hover:text-white hover:border-blue-700'
+                    ? 'bg-blue-50/70 border-blue-600 ring-2 ring-blue-600/15'
+                    : 'bg-slate-50 border-slate-200 text-slate-700 hover:border-slate-300'
                 }`}
               >
                 <div className="flex items-center justify-between mb-0.5">
                   <div className="flex items-center gap-1.5">
                     <span className="text-base sm:text-lg">🇬🇧</span>
-                    <span className="text-xs font-bold text-white">English</span>
+                    <span className="text-xs font-bold text-slate-900">English</span>
                   </div>
                   <span
-                    className={`text-[8px] sm:text-[9px] px-1.5 py-0.2 rounded-full font-mono font-bold ${
+                    className={`text-[9px] px-1.5 py-0.5 rounded-md font-mono font-bold ${
                       currentSlotHasEnAudio
-                        ? 'bg-cyan-950 text-cyan-300 border border-cyan-500'
-                        : 'bg-slate-800 text-slate-400 border border-slate-700'
+                        ? 'bg-blue-50 text-blue-700 border border-blue-200'
+                        : 'bg-slate-100 text-slate-500 border border-slate-200'
                     }`}
                   >
-                    {currentSlotHasEnAudio ? '● Ready' : 'Empty'}
+                    {currentSlotHasEnAudio ? 'Ready' : 'Empty'}
                   </span>
                 </div>
-                <div className="text-[10px] text-slate-300 pl-6 sm:pl-7 truncate">
+                <div className="text-[10px] text-slate-500 pl-6 sm:pl-7 truncate">
                   Secondary broadcast
                 </div>
               </button>
@@ -1160,13 +1159,13 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
           </div>
 
           {/* Tabs: Upload vs Live Record */}
-          <div className="flex rounded-xl bg-[#050f24] p-1 border border-blue-900/80">
+          <div className="flex rounded-xl bg-slate-100 p-1 border border-slate-200">
             <button
               onClick={() => setActiveTab('upload')}
               className={`flex-1 py-2 px-2 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
                 activeTab === 'upload'
-                  ? 'bg-blue-600 text-white shadow'
-                  : 'text-slate-300 hover:text-white'
+                  ? 'bg-white text-blue-700 shadow-xs border border-slate-200/80'
+                  : 'text-slate-600 hover:text-slate-900'
               }`}
             >
               <Upload className="w-3.5 h-3.5 flex-shrink-0" />
@@ -1176,8 +1175,8 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
               onClick={() => setActiveTab('record')}
               className={`flex-1 py-2 px-2 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
                 activeTab === 'record'
-                  ? 'bg-blue-600 text-white shadow'
-                  : 'text-slate-300 hover:text-white'
+                  ? 'bg-white text-blue-700 shadow-xs border border-slate-200/80'
+                  : 'text-slate-600 hover:text-slate-900'
               }`}
             >
               <Mic className="w-3.5 h-3.5 flex-shrink-0" />
@@ -1188,17 +1187,17 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
           {/* Tab 1: File Upload (Touch-optimized for Mobile) */}
           {activeTab === 'upload' && (
             <div>
-              <label className="border-2 border-dashed border-blue-700/80 hover:border-cyan-400 bg-[#061129]/60 hover:bg-[#071633] rounded-2xl p-4 sm:p-5 flex flex-col items-center justify-center cursor-pointer transition-colors group text-center active:scale-[0.99]">
-                <div className="w-11 h-11 sm:w-12 sm:h-12 rounded-xl bg-blue-900/60 border border-blue-700 flex items-center justify-center text-cyan-400 mb-2 group-hover:scale-110 transition-transform">
+              <label className="border-2 border-dashed border-slate-300 hover:border-blue-500 bg-white hover:bg-blue-50/40 rounded-2xl p-4 sm:p-5 flex flex-col items-center justify-center cursor-pointer transition-colors group text-center active:scale-[0.99]">
+                <div className="w-11 h-11 sm:w-12 sm:h-12 rounded-xl bg-blue-50 border border-blue-200 flex items-center justify-center text-blue-600 mb-2 group-hover:scale-105 transition-transform">
                   <Upload className="w-5 h-5 sm:w-6 sm:h-6" />
                 </div>
-                <span className="text-xs sm:text-sm font-bold text-white">
+                <span className="text-xs sm:text-sm font-bold text-slate-900">
                   Ketuk untuk Pilih File MP3 dari HP / Komputer
                 </span>
-                <span className="text-[10px] sm:text-[11px] text-blue-300/80 mt-0.5">
+                <span className="text-[11px] text-slate-500 mt-0.5">
                   Format Audio: .mp3, .wav, .m4a (Maks. 8MB)
                 </span>
-                <div className="mt-2.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold border border-blue-400/40 shadow-sm flex items-center gap-1.5">
+                <div className="mt-2.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold shadow-xs flex items-center gap-1.5">
                   <FileAudio className="w-3.5 h-3.5" />
                   <span>Jelajahi File Suara</span>
                 </div>
@@ -1217,13 +1216,13 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
 
           {/* Tab 2: Live Recording */}
           {activeTab === 'record' && (
-            <div className="bg-[#061129]/70 border border-blue-800 rounded-2xl p-3.5 sm:p-4 text-center">
+            <div className="bg-white border border-slate-200 rounded-2xl p-4 text-center">
               <div className="mb-3">
-                <div className="text-2xl font-mono font-black text-cyan-300">
+                <div className="text-2xl font-mono-tabular font-extrabold text-slate-900">
                   {String(Math.floor(recordingSeconds / 60)).padStart(2, '0')}:
                   {String(recordingSeconds % 60).padStart(2, '0')}
                 </div>
-                <div className="text-xs text-blue-300 mt-0.5">
+                <div className="text-xs text-slate-500 mt-0.5">
                   {recording ? `Merekam suara pengumuman "${slotTitle}" (${selectedLang.toUpperCase()})...` : 'Tekan tombol di bawah untuk mulai merekam melalui mikrofon'}
                 </div>
               </div>
@@ -1232,7 +1231,7 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
                 <button
                   type="button"
                   onClick={startRecording}
-                  className="py-2.5 px-5 rounded-full bg-rose-600 hover:bg-rose-500 text-white font-bold text-xs flex items-center gap-2 mx-auto shadow-lg shadow-rose-950 transition-all cursor-pointer"
+                  className="py-2.5 px-5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs flex items-center gap-2 mx-auto shadow-xs transition-all cursor-pointer"
                 >
                   <Mic className="w-4 h-4 animate-pulse" />
                   <span>Mulai Rekam Suara Petugas</span>
@@ -1241,9 +1240,9 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
                 <button
                   type="button"
                   onClick={stopRecording}
-                  className="py-2.5 px-5 rounded-full bg-amber-500 hover:bg-amber-400 text-black font-bold text-xs flex items-center gap-2 mx-auto shadow-lg shadow-amber-950 transition-all animate-bounce cursor-pointer"
+                  className="py-2.5 px-5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs flex items-center gap-2 mx-auto shadow-xs transition-all cursor-pointer"
                 >
-                  <Square className="w-4 h-4 fill-black" />
+                  <Square className="w-4 h-4 fill-slate-950" />
                   <span>Selesai & Gunakan Rekaman</span>
                 </button>
               )}
@@ -1252,16 +1251,16 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
 
           {/* Audio Player Preview */}
           {previewAudioUrl && (
-            <div className="bg-[#050f24] border border-blue-700/80 rounded-2xl p-3 sm:p-3.5 shadow-md">
+            <div className="bg-white border border-emerald-200 rounded-2xl p-3 sm:p-3.5 shadow-xs">
               <div className="flex items-center justify-between gap-2 mb-1.5">
-                <div className="flex items-center gap-1.5 text-xs font-bold text-emerald-400 min-w-0">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-emerald-700 min-w-0">
                   <CheckCircle className="w-4 h-4 flex-shrink-0" />
                   <span className="truncate">Audio Siap ({targetFileName})</span>
                 </div>
                 <button
                   type="button"
                   onClick={togglePlayPreview}
-                  className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold transition-colors shadow flex-shrink-0 cursor-pointer"
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold transition-colors flex-shrink-0 cursor-pointer whitespace-nowrap"
                 >
                   {isPlaying ? (
                     <>
@@ -1276,11 +1275,11 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
                   )}
                 </button>
               </div>
-              <div className="text-[11px] text-blue-200 leading-snug break-words mt-1 pt-1.5 border-t border-blue-800/50">
+              <div className="text-[11px] text-slate-600 leading-snug break-words mt-1 pt-1.5 border-t border-slate-100">
                 {selectedSlot === 'new_custom' ? (
-                  <span>Audio MP3 ini diputar otomatis pada <strong>pukul {newAlertCalc.triggerTimeStr} WIB</strong> ({customLabel}).</span>
+                  <span>Audio MP3 ini diputar otomatis pada <strong className="text-slate-900">pukul {newAlertCalc.triggerTimeStr} WIB</strong> ({customLabel}).</span>
                 ) : (
-                  <span>Audio MP3 ini diputar saat fase <strong>{slotTitle}</strong>.</span>
+                  <span>Audio MP3 ini diputar saat fase <strong className="text-slate-900">{slotTitle}</strong>.</span>
                 )}
               </div>
             </div>
@@ -1288,18 +1287,18 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
 
         </div>
 
-        {/* Sticky Bottom Action Bar (Easy thumb-reach on mobile) */}
-        <div className="sticky bottom-0 bg-[#071329]/95 backdrop-blur-md border-t border-blue-800/80 px-3.5 py-2.5 sm:px-6 sm:py-3.5 flex items-center justify-between gap-2 z-10 flex-shrink-0">
+        {/* Sticky Bottom Action Bar */}
+        <div className="sticky bottom-0 bg-white border-t border-slate-200 px-3.5 py-3 sm:px-6 sm:py-3.5 flex items-center justify-between gap-2 z-10 flex-shrink-0">
           <div>
             {(hasAudioInSelectedSlot || currentCustomAlert) && selectedSlot !== 'new_custom' ? (
               <button
                 type="button"
                 onClick={handleDeleteAudio}
                 disabled={saving || isReadingFile}
-                className="flex items-center gap-1.5 text-xs text-rose-300 hover:text-white px-2.5 sm:px-3 py-2 rounded-xl bg-rose-950/60 hover:bg-rose-900 border border-rose-800/80 transition-all disabled:opacity-50 font-semibold shadow-sm cursor-pointer"
+                className="flex items-center gap-1.5 text-xs text-rose-700 hover:text-rose-800 px-3 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 border border-rose-200 transition-colors disabled:opacity-50 font-semibold cursor-pointer whitespace-nowrap"
                 title="Hapus file audio"
               >
-                <Trash2 className="w-4 h-4 text-rose-400 flex-shrink-0" />
+                <Trash2 className="w-4 h-4 text-rose-600 flex-shrink-0" />
                 <span className="hidden sm:inline">
                   {currentCustomAlert
                     ? currentSlotHasIdAudio && currentSlotHasEnAudio
@@ -1319,7 +1318,7 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
               type="button"
               onClick={onClose}
               disabled={saving || isReadingFile}
-              className="px-3.5 sm:px-4 py-2 rounded-xl text-xs font-semibold text-slate-300 hover:text-white border border-blue-800 hover:bg-blue-900/60 transition-colors cursor-pointer disabled:opacity-50"
+              className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-600 hover:text-slate-900 border border-slate-300 bg-white hover:bg-slate-50 transition-colors cursor-pointer disabled:opacity-50"
             >
               Tutup
             </button>
@@ -1327,7 +1326,7 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
               type="button"
               onClick={handleSaveAudio}
               disabled={saving || isReadingFile || !previewAudioUrl}
-              className="px-4 sm:px-5 py-2 rounded-xl bg-gradient-to-r from-blue-600 to-cyan-600 hover:from-blue-500 hover:to-cyan-500 text-white text-xs font-bold shadow-lg disabled:opacity-50 transition-all active:scale-95 cursor-pointer flex items-center gap-1.5"
+              className="px-4 sm:px-5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold shadow-xs disabled:opacity-50 transition-all cursor-pointer flex items-center gap-1.5 whitespace-nowrap"
             >
               {saving ? (
                 <>

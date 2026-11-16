@@ -35,46 +35,42 @@ export const AudioNotificationToast: React.FC<AudioNotificationToastProps> = ({
   const { train, type, customLabel } = alert;
 
   // Configuration based on alert phase
-  let badgeLabel = 'PERINGATAN BATAS AKHIR';
-  let badgeBg = 'bg-amber-500/20 text-amber-300 border-amber-500/50';
-  let cardBorder = 'border-amber-500';
-  let cardBg = 'bg-[#180e03]';
-  let iconBg = 'bg-amber-500 text-black';
+  let badgeLabel = 'Peringatan Batas Akhir';
+  let badgeColor = 'text-amber-700';
+  let cardBorder = 'border-amber-300';
+  let iconBg = 'bg-amber-50 text-amber-700 border-amber-200';
   let title = `Panggilan Terakhir: KA Feeder ${train.schedule.whooshTrainNo}`;
   let description = `Gate keberangkatan akan ditutup dalam ${Math.max(1, train.minutesUntilCloseGate)} menit (pukul ${train.closeGateTime} WIB). Silakan segera menuju gate keberangkatan.`;
-  let btnColor = 'bg-amber-500 hover:bg-amber-400 text-black';
-  let icon = <AlertTriangle className="w-6 h-6 fill-black" />;
+  let btnColor = 'bg-amber-600 hover:bg-amber-700 text-white';
+  let icon = <AlertTriangle className="w-5 h-5" />;
 
   if (type === 'PRE_OPEN') {
-    badgeLabel = 'PERSIAPAN GATE IN (2 MENIT)';
-    badgeBg = 'bg-cyan-500/20 text-cyan-300 border-cyan-500/50';
-    cardBorder = 'border-cyan-500';
-    cardBg = 'bg-[#04152b]';
-    iconBg = 'bg-cyan-500 text-black';
+    badgeLabel = 'Persiapan Gate In (2 Menit)';
+    badgeColor = 'text-blue-700';
+    cardBorder = 'border-blue-300';
+    iconBg = 'bg-blue-50 text-blue-700 border-blue-200';
     title = `Gate In Dibuka 2 Menit Lagi: KA Feeder ${train.schedule.whooshTrainNo}`;
     description = `Pemeriksaan tiket dibuka pukul ${train.checkingStartTime} WIB (keberangkatan ${train.departureTime} WIB). Mohon persiapkan tiket fisik atau e-ticket Anda.`;
-    btnColor = 'bg-cyan-500 hover:bg-cyan-400 text-black';
-    icon = <Clock className="w-6 h-6 text-black" />;
+    btnColor = 'bg-blue-600 hover:bg-blue-700 text-white';
+    icon = <Clock className="w-5 h-5" />;
   } else if (type === 'GATE_OPENED') {
-    badgeLabel = 'GATE IN RESMI DIBUKA';
-    badgeBg = 'bg-emerald-500/20 text-emerald-300 border-emerald-500/50';
-    cardBorder = 'border-emerald-500';
-    cardBg = 'bg-[#041f17]';
-    iconBg = 'bg-emerald-500 text-black';
+    badgeLabel = 'Gate In Resmi Dibuka';
+    badgeColor = 'text-emerald-700';
+    cardBorder = 'border-emerald-300';
+    iconBg = 'bg-emerald-50 text-emerald-700 border-emerald-200';
     title = `Gate In Dibuka: KA Feeder ${train.schedule.whooshTrainNo}`;
     description = `Pemeriksaan tiket dan boarding gate in kini telah dibuka. Para penumpang dipersilakan masuk melalui pintu gate dan menuju peron.`;
-    btnColor = 'bg-emerald-500 hover:bg-emerald-400 text-black';
-    icon = <DoorOpen className="w-6 h-6 text-black" />;
+    btnColor = 'bg-emerald-600 hover:bg-emerald-700 text-white';
+    icon = <DoorOpen className="w-5 h-5" />;
   } else if (type === 'CUSTOM_MP3') {
-    badgeLabel = 'PENGUMUMAN MP3 KHUSUS';
-    badgeBg = 'bg-purple-500/20 text-purple-300 border-purple-500/50';
-    cardBorder = 'border-purple-500';
-    cardBg = 'bg-[#150a26]';
-    iconBg = 'bg-purple-600 text-white';
+    badgeLabel = 'Pengumuman MP3 Khusus';
+    badgeColor = 'text-indigo-700';
+    cardBorder = 'border-indigo-300';
+    iconBg = 'bg-indigo-50 text-indigo-700 border-indigo-200';
     title = `${customLabel || 'Pengumuman MP3'}: KA Feeder ${train.schedule.whooshTrainNo}`;
     description = `Memutar rekaman audio MP3 khusus stasiun untuk jadwal keberangkatan ${train.departureTime} WIB.`;
-    btnColor = 'bg-purple-600 hover:bg-purple-500 text-white';
-    icon = <Volume2 className="w-6 h-6 text-white" />;
+    btnColor = 'bg-indigo-600 hover:bg-indigo-700 text-white';
+    icon = <Volume2 className="w-5 h-5" />;
   }
 
   return (
@@ -82,19 +78,20 @@ export const AudioNotificationToast: React.FC<AudioNotificationToastProps> = ({
       aria-label="Notifikasi Pengumuman Suara Stasiun"
       className="fixed bottom-5 right-5 z-50 max-w-md w-full px-4 animate-slideUp"
     >
-      <div className={`${cardBg} border-2 ${cardBorder} rounded-2xl p-4 shadow-[0_10px_35px_rgba(0,0,0,0.5)] text-white relative`}>
+      <div className={`bg-white border ${cardBorder} rounded-xl p-4 shadow-xl text-slate-900 relative`}>
         <div className="flex items-start gap-3">
-          <div className={`p-2.5 rounded-xl ${iconBg} flex-shrink-0 animate-pulse`}>
+          <div className={`p-2.5 rounded-lg border ${iconBg} flex-shrink-0`}>
             {icon}
           </div>
 
-          <div className="flex-1 pr-4">
-            <div className="flex items-center gap-2">
-              <span className={`text-[11px] font-black uppercase tracking-wider px-2 py-0.5 rounded border ${badgeBg}`}>
+          <div className="flex-1 pr-5 min-w-0">
+            <div className="flex items-center gap-2 flex-wrap text-xs">
+              <span className={`font-bold ${badgeColor}`}>
                 {badgeLabel}
               </span>
-              <span className="flex items-center gap-1 text-[11px] text-blue-200">
-                <Volume2 className="w-3.5 h-3.5 text-cyan-400 animate-pulse" />
+              <span className="text-slate-300" aria-hidden="true">·</span>
+              <span className="flex items-center gap-1 text-slate-500">
+                <Volume2 className="w-3.5 h-3.5 text-blue-600" />
                 {Boolean(
                   alert.customAudioUrl ||
                   alert.customAudioEnUrl ||
@@ -104,31 +101,31 @@ export const AudioNotificationToast: React.FC<AudioNotificationToastProps> = ({
                   train.schedule.audioClosingUrl
                 )
                   ? (alert.customAudioEnUrl || train.schedule.audioPreOpenEnUrl || train.schedule.audioGateOpenEnUrl || train.schedule.audioClosingEnUrl || train.schedule.audioEnUrl)
-                    ? 'MP3 Bilingual (🇮🇩 ID + 🇬🇧 EN)'
+                    ? 'MP3 Bilingual (ID + EN)'
                     : 'MP3 Rekaman Petugas'
                   : 'Suara Sistem'}
               </span>
             </div>
 
-            <h4 className="text-base font-black text-white mt-1">
+            <h4 className="text-sm font-bold text-slate-900 mt-1">
               {title}
             </h4>
 
-            <p className="text-xs text-slate-200 mt-1 leading-relaxed">
+            <p className="text-xs text-slate-600 mt-1 leading-relaxed">
               {description}
             </p>
 
             <div className="flex items-center gap-2 mt-3">
               <button
                 onClick={onReplayAudio}
-                className={`flex items-center gap-1.5 text-xs font-bold px-3 py-1.5 rounded-lg ${btnColor} shadow transition-transform active:scale-95`}
+                className={`flex items-center gap-1.5 text-xs font-semibold px-3 py-1.5 rounded-lg ${btnColor} transition-colors cursor-pointer`}
               >
-                <Play className="w-3.5 h-3.5 fill-black" />
+                <Play className="w-3.5 h-3.5 fill-white" />
                 Putar Ulang Pengumuman
               </button>
               <button
                 onClick={onDismiss}
-                className="text-xs text-slate-300 hover:text-white px-2.5 py-1.5 rounded-lg border border-slate-600 hover:bg-slate-800"
+                className="text-xs text-slate-600 hover:text-slate-900 font-medium px-2.5 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 cursor-pointer"
               >
                 Tutup
               </button>
@@ -137,7 +134,7 @@ export const AudioNotificationToast: React.FC<AudioNotificationToastProps> = ({
 
           <button
             onClick={onDismiss}
-            className="text-slate-400 hover:text-white p-1 rounded-lg hover:bg-slate-800 absolute top-3 right-3"
+            className="text-slate-400 hover:text-slate-700 p-1 rounded-lg hover:bg-slate-100 absolute top-3 right-3 cursor-pointer"
             title="Tutup Notifikasi"
           >
             <X className="w-4 h-4" />

@@ -36,15 +36,15 @@ import { LoginPage } from './components/LoginPage';
 import { AudioNotificationToast, ActiveAlertInfo } from './components/AudioNotificationToast';
 import {
   Monitor,
-  Settings,
   UserCheck,
   LogOut,
   Shield,
   Train,
   Database,
   Volume2,
-  Navigation,
   Radio,
+  Menu,
+  X,
 } from 'lucide-react';
 
 export interface StationStaffUser {
@@ -93,6 +93,8 @@ export default function App() {
   const [adminSubView, setAdminSubView] = useState<'schedules' | 'simulate'>(() => {
     return checkIsSimulatePath() ? 'simulate' : 'schedules';
   });
+  const [adminSection, setAdminSection] = useState<'schedules' | 'audio'>('schedules');
+  const [isSidebarOpen, setIsSidebarOpen] = useState<boolean>(false);
   const [simulateScheduleId, setSimulateScheduleId] = useState<string | undefined>(undefined);
   const [isTvCleanMode, setIsTvCleanMode] = useState<boolean>(true);
   const [currentUser, setCurrentUser] = useState<User | StationStaffUser | null>(() => {
@@ -183,17 +185,19 @@ export default function App() {
   // Sync body class for background and scrollbars
   useEffect(() => {
     if (typeof document !== 'undefined') {
-      if (theme === 'light') {
+      if (activeTab === 'admin') {
+        document.body.classList.remove('theme-light', 'bg-[#0b1329]', 'bg-slate-100');
+        document.body.classList.add('bg-slate-50');
+      } else if (theme === 'light') {
         document.body.classList.add('theme-light');
-        document.body.classList.remove('bg-[#0b1329]');
+        document.body.classList.remove('bg-[#0b1329]', 'bg-slate-50');
         document.body.classList.add('bg-slate-100');
       } else {
-        document.body.classList.remove('theme-light');
-        document.body.classList.remove('bg-slate-100');
+        document.body.classList.remove('theme-light', 'bg-slate-100', 'bg-slate-50');
         document.body.classList.add('bg-[#0b1329]');
       }
     }
-  }, [theme]);
+  }, [theme, activeTab]);
 
   // Current time state (Real-time by default)
   const [currentTime, setCurrentTime] = useState<Date>(new Date());
@@ -744,185 +748,363 @@ export default function App() {
   };
 
   const activeTrainCount = computedSchedules.filter((s) => !s.hasDeparted).length;
+  const formattedAdminTime = `${String(currentTime.getHours()).padStart(2, '0')}:${String(
+    currentTime.getMinutes()
+  ).padStart(2, '0')}:${String(currentTime.getSeconds()).padStart(2, '0')}`;
+
+  const navItems = [
+    {
+      id: 'schedules' as const,
+      label: 'Jadwal KA Feeder',
+      icon: Train,
+      isActive: adminSubView === 'schedules' && adminSection === 'schedules',
+      onClick: () => {
+        navigateTo('admin', 'schedules');
+        setAdminSection('schedules');
+        setIsSidebarOpen(false);
+      },
+    },
+    {
+      id: 'audio' as const,
+      label: 'Audio & Mixer TOA',
+      icon: Volume2,
+      isActive: adminSubView === 'schedules' && adminSection === 'audio',
+      onClick: () => {
+        navigateTo('admin', 'schedules');
+        setAdminSection('audio');
+        setIsSidebarOpen(false);
+      },
+    },
+    {
+      id: 'simulate' as const,
+      label: 'Live Tracking Kereta',
+      icon: Radio,
+      isActive: adminSubView === 'simulate',
+      onClick: () => {
+        navigateTo('admin', 'simulate');
+        setIsSidebarOpen(false);
+      },
+    },
+  ];
+
+  const currentPageTitle =
+    adminSubView === 'simulate'
+      ? 'Live Tracking Kereta'
+      : adminSection === 'audio'
+      ? 'Audio & Mixer TOA'
+      : 'Jadwal KA Feeder';
+
+  const currentPageDescription =
+    adminSubView === 'simulate'
+      ? 'Monitoring live pergerakan kereta koridor Bandung – Cimahi – Padalarang.'
+      : adminSection === 'audio'
+      ? 'Pengaturan audio universal, master volume, peredam akhiran, animasi gate, dan meter dBFS.'
+      : 'Atur jadwal KA Feeder & Whoosh, status delay, dan kelola file MP3 pengumuman.';
+
+  const staffName =
+    currentUser?.displayName ||
+    (currentUser?.isAnonymous ? 'Petugas Demo' : currentUser?.email) ||
+    'Petugas Stasiun';
 
   return (
-    <div className={`min-h-screen flex flex-col justify-start transition-colors duration-200 ${
-      theme === 'light'
-        ? 'bg-slate-100 text-slate-800 selection:bg-red-600 selection:text-white'
-        : 'bg-[#070e1f] text-slate-100 selection:bg-blue-600 selection:text-white'
-    }`}>
-      
-      {/* Top Application Bar (Only shown in /admin route) */}
-      {activeTab === 'admin' ? (
-        <header className="bg-[#050b18] border-b border-blue-900/80 px-3 sm:px-4 py-2.5 sm:py-3 sticky top-0 z-40 backdrop-blur-md">
-          <div className="max-w-7xl mx-auto flex items-center justify-between gap-2 sm:gap-3">
-            {/* Brand & System Tag */}
-            <div className="flex items-center gap-2 sm:gap-3 min-w-0">
-              <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-blue-600 flex items-center justify-center text-white shadow-md shadow-blue-900 border border-blue-400/40 flex-shrink-0">
-                <Train className="w-4 h-4 sm:w-5 sm:h-5" />
+    <div
+      className={`min-h-screen flex flex-col justify-start transition-colors duration-200 ${
+        activeTab === 'admin'
+          ? 'bg-slate-50 text-slate-900 selection:bg-blue-600 selection:text-white'
+          : theme === 'light'
+          ? 'bg-slate-100 text-slate-800 selection:bg-red-600 selection:text-white'
+          : 'bg-[#070e1f] text-slate-100 selection:bg-blue-600 selection:text-white'
+      }`}
+    >
+      {activeTab === 'pids' ? (
+        <>
+          {/* TAB 1: DISPLAY PIDS - full-bleed, untouched */}
+          <main className="flex-1">
+            <div className="w-full">
+              <div className="text-2xl sm:text-3xl lg:text-4xl">
+                <ScheduleTable
+                  computedList={computedSchedules}
+                  currentTime={currentTime}
+                  onClockClick={handleOpenAdminTab}
+                  isDbConnected={isDbConnected}
+                  theme={theme}
+                  onToggleTheme={toggleTheme}
+                  externalGateAnimation={activeGateAnimation}
+                  onExternalGateAnimationComplete={() => setActiveGateAnimation(null)}
+                  gateAnimationEnabled={gateAnimationEnabled}
+                  onToggleGateAnimation={handleToggleGateAnimation}
+                />
+              </div>
+            </div>
+          </main>
+
+          {/* Discrete Corner Toggle Button for Admin Access (TV Display Mode) */}
+          <div className="fixed bottom-3 right-3 z-30 opacity-40 hover:opacity-100 transition-opacity">
+            <button
+              onClick={handleOpenAdminTab}
+              className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-[11px] font-semibold shadow-lg backdrop-blur-sm transition-all cursor-pointer ${
+                theme === 'light'
+                  ? 'bg-white/90 hover:bg-red-50 border-red-300 text-red-700 hover:text-red-900'
+                  : 'bg-[#071329]/80 hover:bg-blue-900/90 border-blue-800/60 hover:border-cyan-400 text-blue-300 hover:text-white'
+              }`}
+              title="Akses Konfigurasi Petugas (Wajib Login)"
+            >
+              <Shield className={`w-3.5 h-3.5 ${theme === 'light' ? 'text-red-600' : 'text-cyan-400'}`} />
+              <span className="hidden sm:inline">Akses Petugas</span>
+              {currentUser && (
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" title="Terotentikasi"></span>
+              )}
+            </button>
+          </div>
+        </>
+      ) : !currentUser ? (
+        <main className="flex-1 p-4 sm:p-6 flex items-center justify-center bg-slate-100">
+          <div className="max-w-md w-full mx-auto">
+            <LoginPage
+              onSuccess={() => {
+                try {
+                  const saved = localStorage.getItem('feeder_staff_auth');
+                  if (saved) setCurrentUser(JSON.parse(saved));
+                } catch (e) {
+                  // handled by auth listener
+                }
+              }}
+              onCancel={() => navigateTo('pids')}
+            />
+          </div>
+        </main>
+      ) : (
+        /* TAB 2: ADMIN DASHBOARD SHELL WITH WHITE SIDEBAR NAVIGATION */
+        <div className="min-h-screen flex bg-slate-50 text-slate-900">
+          {/* Desktop Fixed Left Sidebar (Pure White) */}
+          <aside className="hidden lg:flex lg:flex-col lg:w-64 lg:fixed lg:inset-y-0 bg-white border-r border-slate-200 z-30">
+            {/* Sidebar Brand */}
+            <div className="h-16 px-5 border-b border-slate-200 flex items-center gap-3 flex-shrink-0">
+              <div className="w-9 h-9 rounded-xl bg-blue-600 flex items-center justify-center text-white shadow-xs flex-shrink-0">
+                <Train className="w-5 h-5" />
               </div>
               <div className="min-w-0">
-                <div className="flex items-center gap-1.5 sm:gap-2">
-                  <span className="font-black text-xs sm:text-sm tracking-wide text-white truncate">
-                    PIDS KA FEEDER
-                  </span>
-                  <span className="text-[9px] sm:text-[10px] font-bold px-1.5 py-0.2 rounded bg-red-700 text-white uppercase flex-shrink-0">
-                    Whoosh
-                  </span>
-                  {isDbConnected && (
-                    <span className="hidden sm:inline-flex items-center gap-1 text-[10px] text-emerald-300 bg-emerald-950/80 border border-emerald-800 px-1.5 py-0.5 rounded font-mono">
-                      <Database className="w-2.5 h-2.5 text-emerald-400" />
-                      Live
-                    </span>
-                  )}
+                <div className="font-extrabold text-sm text-slate-900 tracking-tight truncate">
+                  PIDS KA Feeder
                 </div>
-                <div className="text-[10px] sm:text-[11px] text-blue-300/80 truncate">
-                  Panel Admin & Audio MP3 (Petugas)
+                <div className="text-[11px] text-slate-500 truncate">
+                  Panel Operasional Stasiun
                 </div>
               </div>
             </div>
 
-            {/* Switch back to TV Display and Auth info */}
-            <div className="flex items-center gap-1.5 sm:gap-3 justify-end flex-shrink-0">
-              <button
-                onClick={() => navigateTo('pids')}
-                className="flex items-center gap-1 sm:gap-1.5 px-2.5 sm:px-3.5 py-1.5 rounded-lg text-xs font-bold bg-blue-600 hover:bg-blue-500 text-white shadow transition-all cursor-pointer"
-              >
-                <Monitor className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">Kembali ke TV Display</span>
-                <span className="sm:hidden">TV Display</span>
-              </button>
+            {/* Sidebar Navigation */}
+            <nav className="flex-1 px-3 py-5 space-y-1.5 overflow-y-auto" aria-label="Menu Dashboard Admin">
+              <div className="px-3 pb-1 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                Navigasi Utama
+              </div>
+              {navItems.map((nav) => {
+                const Icon = nav.icon;
+                return (
+                  <button
+                    key={nav.id}
+                    type="button"
+                    onClick={nav.onClick}
+                    className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                      nav.isActive
+                        ? 'bg-blue-50 text-blue-700 border border-blue-200/80 shadow-2xs'
+                        : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100/80 border border-transparent'
+                    }`}
+                  >
+                    <Icon className={`w-4 h-4 flex-shrink-0 ${nav.isActive ? 'text-blue-600' : 'text-slate-400'}`} />
+                    <span className="truncate">{nav.label}</span>
+                  </button>
+                );
+              })}
 
-              {currentUser && (
-                <div className="flex items-center gap-1.5 sm:gap-2">
-                  <div className="hidden lg:block text-right">
-                    <div className="text-[11px] font-bold text-cyan-300 flex items-center justify-end gap-1">
-                      <UserCheck className="w-3 h-3 text-emerald-400" />
-                      <span>
-                        {currentUser.displayName ||
-                          (currentUser.isAnonymous ? 'Petugas Demo' : currentUser.email) ||
-                          'Petugas nimble-plasma-xpqwl'}
-                      </span>
+              <div className="pt-4 mt-4 border-t border-slate-200">
+                <div className="px-3 pb-1 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                  Layar Publik
+                </div>
+                <button
+                  type="button"
+                  onClick={() => navigateTo('pids')}
+                  className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm font-semibold text-slate-600 hover:text-slate-900 hover:bg-slate-100/80 transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <Monitor className="w-4 h-4 flex-shrink-0 text-slate-400" />
+                  <span className="truncate">Layar TV PIDS</span>
+                </button>
+              </div>
+            </nav>
+
+            {/* Sidebar Footer: Staff Info & DB Status */}
+            <div className="p-4 border-t border-slate-200 space-y-3 bg-white flex-shrink-0">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="inline-flex items-center gap-1.5 text-slate-600 font-medium">
+                  <Database className={`w-3.5 h-3.5 ${isDbConnected ? 'text-emerald-600' : 'text-slate-400'}`} />
+                  <span>{isDbConnected ? 'Database Terhubung' : 'Mode Offline'}</span>
+                </span>
+                <span className={`w-2 h-2 rounded-full ${isDbConnected ? 'bg-emerald-500' : 'bg-slate-300'}`} />
+              </div>
+
+              <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-100">
+                <div className="flex items-center gap-2 min-w-0">
+                  <div className="w-8 h-8 rounded-lg bg-slate-100 border border-slate-200 flex items-center justify-center text-slate-600 flex-shrink-0">
+                    <UserCheck className="w-4 h-4 text-blue-600" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-slate-900 truncate">{staffName}</div>
+                    <div className="text-[10px] text-slate-500">Petugas Aktif</div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleLogout}
+                  className="p-2 rounded-lg text-slate-500 hover:text-rose-700 hover:bg-rose-50 border border-transparent hover:border-rose-200 transition-colors cursor-pointer"
+                  title="Keluar dari akun petugas"
+                  aria-label="Keluar"
+                >
+                  <LogOut className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+          </aside>
+
+          {/* Mobile Drawer Sidebar */}
+          {isSidebarOpen && (
+            <div className="fixed inset-0 z-50 lg:hidden flex">
+              <div
+                className="fixed inset-0 bg-slate-900/40 backdrop-blur-xs"
+                onClick={() => setIsSidebarOpen(false)}
+              />
+              <aside className="relative w-72 max-w-[85vw] bg-white border-r border-slate-200 h-full flex flex-col z-10 shadow-2xl">
+                <div className="h-16 px-4 border-b border-slate-200 flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="w-8 h-8 rounded-xl bg-blue-600 flex items-center justify-center text-white">
+                      <Train className="w-4 h-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="font-extrabold text-sm text-slate-900 truncate">PIDS KA Feeder</div>
+                      <div className="text-[11px] text-slate-500 truncate">Panel Operasional</div>
                     </div>
                   </div>
-
                   <button
-                    onClick={handleLogout}
-                    className="p-1.5 rounded-lg bg-rose-950/70 hover:bg-rose-900 border border-rose-800 text-rose-300 text-xs flex items-center gap-1 transition-colors cursor-pointer"
-                    title="Keluar dari akun petugas"
+                    type="button"
+                    onClick={() => setIsSidebarOpen(false)}
+                    className="p-2 rounded-lg text-slate-500 hover:text-slate-900 hover:bg-slate-100 cursor-pointer"
+                    aria-label="Tutup menu"
                   >
-                    <LogOut className="w-3.5 h-3.5" />
-                    <span className="hidden sm:inline">Keluar</span>
+                    <X className="w-5 h-5" />
                   </button>
                 </div>
-              )}
-            </div>
-          </div>
-        </header>
-      ) : null}
 
-      {/* Main Content Area */}
-      <main className={activeTab === 'pids' ? 'flex-1' : 'flex-1 p-2.5 sm:p-6 lg:p-8'}>
-        <div className={activeTab === 'pids' ? 'w-full' : 'max-w-7xl w-full mx-auto'}>
-          
-          {activeTab === 'pids' ? (
-            /* TAB 1: DISPLAY PIDS - full-bleed, font gede buat kebaca dari jauh */
-            <div className="text-2xl sm:text-3xl lg:text-4xl">
-              <ScheduleTable
-                computedList={computedSchedules}
-                currentTime={currentTime}
-                onClockClick={handleOpenAdminTab}
-                isDbConnected={isDbConnected}
-                theme={theme}
-                onToggleTheme={toggleTheme}
-                externalGateAnimation={activeGateAnimation}
-                onExternalGateAnimationComplete={() => setActiveGateAnimation(null)}
-                gateAnimationEnabled={gateAnimationEnabled}
-                onToggleGateAnimation={handleToggleGateAnimation}
-              />
-            </div>
-          ) : (
-            /* TAB 2: ADMIN - padding & max-width tetap kaya sekarang */
-            !currentUser ? (
-              <LoginPage
-                onSuccess={() => {
-                  try {
-                    const saved = localStorage.getItem('feeder_staff_auth');
-                    if (saved) setCurrentUser(JSON.parse(saved));
-                  } catch (e) {
-                    // handled by auth listener
-                  }
-                }}
-                onCancel={() => navigateTo('pids')}
-              />
-            ) : (
-              <div className="space-y-6">
-                {/* Admin Sub Navigation Tab Switcher */}
-                <div className="border-b border-blue-800/80 pb-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                  <div>
-                    <h1 className="text-2xl font-black text-white flex items-center gap-2">
-                      {adminSubView === 'simulate' ? (
-                        <>
-                          <Radio className="w-6 h-6 text-emerald-400 animate-pulse" />
-                          <span>Live Tracking Perjalanan KA Feeder & Node Stasiun</span>
-                        </>
-                      ) : (
-                        <>
-                          <Settings className="w-6 h-6 text-cyan-400" />
-                          <span>Dashboard Pengatur Jadwal KA Feeder</span>
-                        </>
-                      )}
-                    </h1>
-                    <p className="text-xs text-blue-200/80 mt-1">
-                      {adminSubView === 'simulate'
-                        ? 'Monitoring live pergerakan kereta Bandung ➔ Cimahi (berhenti 2m) ➔ Padalarang beserta kereta lawan Padalarang ➔ Bandung secara real-time.'
-                        : 'Atur jadwal keberangkatan KA Feeder & Whoosh, sinkronisasi real-time ke Firestore, dan unggah file audio MP3 pengumuman per nomor KA.'}
-                    </p>
-                  </div>
-
-                  <div className="flex items-center gap-2.5 flex-wrap">
-                    {/* Switcher between Schedules & Live Tracking */}
-                    <div className="flex items-center gap-1 bg-[#050e1f] p-1 rounded-xl border border-blue-800/80">
+                <nav className="flex-1 p-3 space-y-1.5 overflow-y-auto">
+                  {navItems.map((nav) => {
+                    const Icon = nav.icon;
+                    return (
                       <button
-                        onClick={() => navigateTo('admin', 'schedules')}
-                        className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                          adminSubView === 'schedules'
-                            ? 'bg-blue-600 text-white shadow-md'
-                            : 'text-blue-300 hover:text-white hover:bg-blue-900/50'
+                        key={nav.id}
+                        type="button"
+                        onClick={nav.onClick}
+                        className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                          nav.isActive
+                            ? 'bg-blue-50 text-blue-700 border border-blue-200'
+                            : 'text-slate-700 hover:bg-slate-100 border border-transparent'
                         }`}
                       >
-                        <Settings className="w-3.5 h-3.5" />
-                        <span>Jadwal & Audio</span>
+                        <Icon className={`w-4 h-4 ${nav.isActive ? 'text-blue-600' : 'text-slate-400'}`} />
+                        <span>{nav.label}</span>
                       </button>
-                      <button
-                        onClick={() => navigateTo('admin', 'simulate')}
-                        className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                          adminSubView === 'simulate'
-                            ? 'bg-gradient-to-r from-emerald-400 to-teal-300 text-slate-950 font-black shadow-md'
-                            : 'text-emerald-300 hover:text-white hover:bg-emerald-950/50'
-                        }`}
-                      >
-                        <Radio className="w-3.5 h-3.5" />
-                        <span>Live Tracking (/admin/simulate)</span>
-                      </button>
-                    </div>
+                    );
+                  })}
 
+                  <div className="pt-3 mt-3 border-t border-slate-200">
                     <button
-                      onClick={() => navigateTo('pids')}
-                      className="px-3.5 py-2 rounded-xl bg-blue-900 hover:bg-blue-800 border border-blue-700 text-xs font-bold text-white transition-colors flex items-center gap-1.5 cursor-pointer"
+                      type="button"
+                      onClick={() => {
+                        setIsSidebarOpen(false);
+                        navigateTo('pids');
+                      }}
+                      className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm font-semibold text-slate-700 hover:bg-slate-100 cursor-pointer whitespace-nowrap"
                     >
-                      <Monitor className="w-3.5 h-3.5" />
-                      <span>Display Stasiun</span>
+                      <Monitor className="w-4 h-4 text-slate-400" />
+                      <span>Layar TV PIDS</span>
                     </button>
                   </div>
+                </nav>
+
+                <div className="p-4 border-t border-slate-200 flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-slate-900 truncate">{staffName}</div>
+                    <div className="text-[11px] text-slate-500">
+                      {isDbConnected ? 'Database Terhubung' : 'Mode Offline'}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleLogout}
+                    className="px-3 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <LogOut className="w-3.5 h-3.5" />
+                    <span>Keluar</span>
+                  </button>
+                </div>
+              </aside>
+            </div>
+          )}
+
+          {/* Main Admin Workspace Column */}
+          <div className="flex-1 lg:pl-64 flex flex-col min-w-0">
+            {/* Contextual White Top Bar */}
+            <header className="h-16 bg-white/95 backdrop-blur-md border-b border-slate-200 px-4 sm:px-6 flex items-center justify-between gap-4 sticky top-0 z-20">
+              <div className="flex items-center gap-3 min-w-0">
+                <button
+                  type="button"
+                  onClick={() => setIsSidebarOpen(true)}
+                  className="lg:hidden p-2 rounded-xl border border-slate-200 text-slate-700 hover:bg-slate-100 cursor-pointer flex-shrink-0"
+                  aria-label="Buka menu navigasi"
+                >
+                  <Menu className="w-5 h-5" />
+                </button>
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs text-slate-400 font-medium hidden sm:inline">Admin</span>
+                    <span className="text-xs text-slate-300 hidden sm:inline">/</span>
+                    <h1 className="text-base sm:text-lg font-extrabold text-slate-900 truncate">
+                      {currentPageTitle}
+                    </h1>
+                  </div>
+                  <p className="text-xs text-slate-500 truncate hidden md:block">
+                    {currentPageDescription}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2.5 sm:gap-3 flex-shrink-0">
+                <div className="hidden sm:flex items-center gap-2 text-xs text-slate-600 bg-slate-50 border border-slate-200 px-3 py-1.5 rounded-xl font-mono-tabular">
+                  <span className="font-bold text-slate-900">{formattedAdminTime} WIB</span>
+                  <span className="text-slate-300">·</span>
+                  <span>{activeTrainCount} KA Aktif</span>
                 </div>
 
-                {/* Sub View Content: Schedule Dashboard or Train Simulation */}
+                <button
+                  type="button"
+                  onClick={() => navigateTo('pids')}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold bg-blue-600 hover:bg-blue-700 text-white shadow-2xs transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <Monitor className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">TV Display</span>
+                  <span className="sm:hidden">TV</span>
+                </button>
+              </div>
+            </header>
+
+            {/* Admin Content Area */}
+            <main className="flex-1 p-4 sm:p-6 lg:p-8">
+              <div className="max-w-[1440px] w-full mx-auto">
                 {adminSubView === 'simulate' ? (
                   <TrainSimulationView
                     schedules={schedules}
                     initialScheduleId={simulateScheduleId}
-                    onBackToDashboard={() => navigateTo('admin', 'schedules')}
+                    onBackToDashboard={() => {
+                      navigateTo('admin', 'schedules');
+                      setAdminSection('schedules');
+                    }}
                   />
                 ) : (
                   <AdminScheduleDashboard
@@ -930,33 +1112,13 @@ export default function App() {
                     onOpenSimulate={(scheduleId) => navigateTo('admin', 'simulate', scheduleId)}
                     gateAnimationEnabled={gateAnimationEnabled}
                     onToggleGateAnimation={handleToggleGateAnimation}
+                    activeSection={adminSection}
+                    onChangeSection={setAdminSection}
                   />
                 )}
               </div>
-            )
-          )}
-
-        </div>
-      </main>
-
-      {/* Discrete Corner Toggle Button for Admin Access (TV Display Mode) */}
-      {activeTab === 'pids' && (
-        <div className="fixed bottom-3 right-3 z-30 opacity-40 hover:opacity-100 transition-opacity">
-          <button
-            onClick={handleOpenAdminTab}
-            className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-[11px] font-semibold shadow-lg backdrop-blur-sm transition-all cursor-pointer ${
-              theme === 'light'
-                ? 'bg-white/90 hover:bg-red-50 border-red-300 text-red-700 hover:text-red-900'
-                : 'bg-[#071329]/80 hover:bg-blue-900/90 border-blue-800/60 hover:border-cyan-400 text-blue-300 hover:text-white'
-            }`}
-            title="Akses Konfigurasi Petugas (Wajib Login)"
-          >
-            <Shield className={`w-3.5 h-3.5 ${theme === 'light' ? 'text-red-600' : 'text-cyan-400'}`} />
-            <span className="hidden sm:inline">Akses Petugas</span>
-            {currentUser && (
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" title="Terotentikasi"></span>
-            )}
-          </button>
+            </main>
+          </div>
         </div>
       )}
 
