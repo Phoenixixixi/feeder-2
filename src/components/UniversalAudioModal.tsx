@@ -21,6 +21,11 @@ import {
   saveUniversalPreOpenAudio,
   deleteUniversalPreOpenAudio,
 } from '../services/scheduleService';
+import {
+  attachTailVolumeDucking,
+  enforceExactPlaybackSpeed,
+  resolvePlayableAudioSrc,
+} from '../utils/audioAlert';
 
 interface UniversalAudioModalProps {
   appSettings: AppSettings | null;
@@ -46,6 +51,7 @@ export const UniversalAudioModal: React.FC<UniversalAudioModalProps> = ({
   const [successMessage, setSuccessMessage] = useState<string>('');
 
   const audioPlayerRef = useRef<HTMLAudioElement | null>(null);
+  const tailDuckingCleanupRef = useRef<(() => void) | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const recordedChunksRef = useRef<Blob[]>([]);
   const recordingTimerRef = useRef<any>(null);
@@ -70,6 +76,10 @@ export const UniversalAudioModal: React.FC<UniversalAudioModalProps> = ({
   // Cleanup on unmount
   useEffect(() => {
     return () => {
+      if (tailDuckingCleanupRef.current) {
+        tailDuckingCleanupRef.current();
+        tailDuckingCleanupRef.current = null;
+      }
       if (audioPlayerRef.current) {
         audioPlayerRef.current.pause();
         audioPlayerRef.current.removeAttribute('src');
@@ -177,33 +187,40 @@ export const UniversalAudioModal: React.FC<UniversalAudioModalProps> = ({
     }
   };
 
-  const togglePlayPreview = () => {
+  const togglePlayPreview = async () => {
     if (!previewAudioUrl) return;
 
+    if (isPlaying && audioPlayerRef.current) {
+      audioPlayerRef.current.pause();
+      setIsPlaying(false);
+      return;
+    }
+
+    const playableSrc = await resolvePlayableAudioSrc(previewAudioUrl);
+
     if (!audioPlayerRef.current) {
-      const audio = new Audio(previewAudioUrl);
+      const audio = new Audio(playableSrc);
       audio.onended = () => setIsPlaying(false);
       audio.onerror = () => {
         setIsPlaying(false);
         setErrorMessage('Gagal memutar audio preview.');
       };
+      enforceExactPlaybackSpeed(audio);
+      tailDuckingCleanupRef.current = attachTailVolumeDucking(audio, 1);
       audioPlayerRef.current = audio;
     } else {
-      audioPlayerRef.current.src = previewAudioUrl;
+      audioPlayerRef.current.src = playableSrc;
     }
+    audioPlayerRef.current.playbackRate = 1;
+    audioPlayerRef.current.defaultPlaybackRate = 1;
 
-    if (isPlaying) {
-      audioPlayerRef.current.pause();
-      setIsPlaying(false);
-    } else {
-      audioPlayerRef.current
-        .play()
-        .then(() => setIsPlaying(true))
-        .catch(() => {
-          setIsPlaying(false);
-          setErrorMessage('Peramban memblokir pemutaran otomatis.');
-        });
-    }
+    audioPlayerRef.current
+      .play()
+      .then(() => setIsPlaying(true))
+      .catch(() => {
+        setIsPlaying(false);
+        setErrorMessage('Peramban memblokir pemutaran otomatis.');
+      });
   };
 
   const handleSaveAudio = async () => {

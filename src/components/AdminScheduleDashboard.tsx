@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import {
   Train,
   Plus,
@@ -32,16 +32,22 @@ import {
   getOrFetchAudioUrl,
   clearAllAudiosFromAllSchedules,
   subscribeAppSettings,
+  updateAppSetting,
   AppSettings,
 } from '../services/scheduleService';
 import { AudioUploadModal, AudioEventSlot } from './AudioUploadModal';
 import { UniversalAudioModal } from './UniversalAudioModal';
 import { ScheduleFormModal } from './ScheduleFormModal';
 import { DelayModal } from './DelayModal';
+import { AdminAudioDecibelMonitor } from './AdminAudioDecibelMonitor';
 import {
+  connectAudioElementToMeter,
+  ensureAudioContextReady,
+  resolvePlayableAudioSrc,
   triggerManualScheduleAnnouncement,
   cancelManualAnnouncement,
   getScheduleAudioUrl,
+  setTailDuckingConfig,
   ManualAnnouncementType,
   ManualAudioPhase,
 } from '../utils/audioAlert';
@@ -254,17 +260,118 @@ export const AdminScheduleDashboard: React.FC<AdminScheduleDashboardProps> = ({
   const [delayTargetSchedule, setDelayTargetSchedule] = useState<FeederSchedule | null>(null);
   const [playingAudioId, setPlayingAudioId] = useState<string | null>(null);
   const [audioElement, setAudioElement] = useState<HTMLAudioElement | null>(null);
+  const audioMeterDetachRef = useRef<(() => void) | null>(null);
+  const [testVolume, setTestVolume] = useState<number>(0.8);
+  const [tailDuckingEnabled, setTailDuckingEnabled] = useState<boolean>(true);
+  const [tailDuckingPercent, setTailDuckingPercent] = useState<number>(10);
+  const [tailDuckingSeconds, setTailDuckingSeconds] = useState<number>(6);
+  const [volumeSaveStatus, setVolumeSaveStatus] = useState<'idle' | 'saving' | 'saved'>('idle');
+  const volumeSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isLocalVolumeDirtyRef = useRef<boolean>(false);
   const [isResetting, setIsResetting] = useState(false);
   const [appSettings, setAppSettings] = useState<AppSettings | null>(null);
   const [isUniversalModalOpen, setIsUniversalModalOpen] = useState(false);
   const [universalPlaying, setUniversalPlaying] = useState(false);
 
+  const releasePreviewAudio = (aud: HTMLAudioElement | null) => {
+    if (audioMeterDetachRef.current) {
+      audioMeterDetachRef.current();
+      audioMeterDetachRef.current = null;
+    }
+    if (aud) {
+      aud.onended = null;
+      aud.onerror = null;
+      aud.pause();
+      aud.removeAttribute('src');
+      aud.load();
+    }
+  };
+
   useEffect(() => {
     const unsub = subscribeAppSettings((settings) => {
       setAppSettings(settings);
+      if (!isLocalVolumeDirtyRef.current) {
+        if (typeof settings.masterVolume === 'number' && Number.isFinite(settings.masterVolume)) {
+          setTestVolume(Math.max(0.1, Math.min(1, settings.masterVolume)));
+        }
+        const nextEnabled = settings.tailDuckingEnabled !== false;
+        const nextPercent =
+          typeof settings.tailDuckingPercent === 'number' && Number.isFinite(settings.tailDuckingPercent)
+            ? settings.tailDuckingPercent
+            : 10;
+        const nextSeconds =
+          typeof settings.tailDuckingSeconds === 'number' && Number.isFinite(settings.tailDuckingSeconds)
+            ? settings.tailDuckingSeconds
+            : 6;
+        setTailDuckingEnabled(nextEnabled);
+        setTailDuckingPercent(nextPercent);
+        setTailDuckingSeconds(nextSeconds);
+        setTailDuckingConfig({
+          enabled: nextEnabled,
+          tailPercent: nextPercent,
+          tailSeconds: nextSeconds,
+        });
+      }
     });
-    return () => unsub();
+    return () => {
+      unsub();
+      if (volumeSaveTimerRef.current) {
+        clearTimeout(volumeSaveTimerRef.current);
+      }
+    };
   }, []);
+
+  const persistAudioSettings = (patch: Partial<AppSettings>, immediate = false) => {
+    isLocalVolumeDirtyRef.current = true;
+    setVolumeSaveStatus('saving');
+    if (volumeSaveTimerRef.current) {
+      clearTimeout(volumeSaveTimerRef.current);
+    }
+    const commit = async () => {
+      try {
+        await updateAppSetting(patch);
+        setVolumeSaveStatus('saved');
+      } catch (err) {
+        console.error('Gagal menyimpan pengaturan volume:', err);
+        setVolumeSaveStatus('idle');
+      } finally {
+        isLocalVolumeDirtyRef.current = false;
+      }
+    };
+    if (immediate) {
+      void commit();
+    } else {
+      volumeSaveTimerRef.current = setTimeout(() => {
+        void commit();
+      }, 280);
+    }
+  };
+
+  const handleMasterVolumeChange = (nextVol: number, immediate = false) => {
+    const clamped = Math.max(0.1, Math.min(1, Number(nextVol.toFixed(2))));
+    setTestVolume(clamped);
+    persistAudioSettings({ masterVolume: clamped }, immediate);
+  };
+
+  const handleToggleTailDucking = (enabled: boolean) => {
+    setTailDuckingEnabled(enabled);
+    setTailDuckingConfig({ enabled });
+    persistAudioSettings({ tailDuckingEnabled: enabled }, true);
+  };
+
+  const handleTailPercentChange = (percent: number, immediate = false) => {
+    const clamped = Math.max(5, Math.min(100, Math.round(percent)));
+    setTailDuckingPercent(clamped);
+    setTailDuckingConfig({ tailPercent: clamped });
+    persistAudioSettings({ tailDuckingPercent: clamped }, immediate);
+  };
+
+  const handleTailSecondsChange = (seconds: number, immediate = false) => {
+    const clamped = Math.max(1.0, Math.min(15.0, Number(seconds.toFixed(2))));
+    setTailDuckingSeconds(clamped);
+    setTailDuckingConfig({ tailSeconds: clamped });
+    persistAudioSettings({ tailDuckingSeconds: clamped }, immediate);
+  };
 
   // State untuk Pemutaran Pengumuman Manual (+ Bell Pembuka & Penutup)
   const [manualPlayingScheduleId, setManualPlayingScheduleId] = useState<string | null>(null);
@@ -276,9 +383,7 @@ export const AdminScheduleDashboard: React.FC<AdminScheduleDashboardProps> = ({
   useEffect(() => {
     return () => {
       cancelManualAnnouncement();
-      if (audioElement) {
-        audioElement.pause();
-      }
+      releasePreviewAudio(audioElement);
     };
   }, [audioElement]);
 
@@ -391,35 +496,49 @@ export const AdminScheduleDashboard: React.FC<AdminScheduleDashboardProps> = ({
     }
 
     if (playingAudioId === item.id && audioElement) {
-      audioElement.pause();
-      audioElement.removeAttribute('src');
-      audioElement.load();
+      releasePreviewAudio(audioElement);
       setAudioElement(null);
       setPlayingAudioId(null);
       return;
     }
 
     if (audioElement) {
-      audioElement.pause();
-      audioElement.removeAttribute('src');
-      audioElement.load();
+      releasePreviewAudio(audioElement);
+      setUniversalPlaying(false);
     }
 
-    const audio = new Audio(audioUrlToPlay);
+    const playableSrc = await resolvePlayableAudioSrc(audioUrlToPlay);
+    await ensureAudioContextReady();
+
+    const audio = new Audio();
+    audio.preload = 'auto';
+    audioMeterDetachRef.current = connectAudioElementToMeter(
+      audio,
+      testVolume,
+      `Preview KA ${item.whooshTrainNo}`,
+      playableSrc
+    );
     audio.onended = () => {
-      audio.removeAttribute('src');
-      audio.load();
+      releasePreviewAudio(audio);
       setPlayingAudioId(null);
+      setAudioElement(null);
     };
     audio.onerror = () => {
-      audio.removeAttribute('src');
-      audio.load();
+      releasePreviewAudio(audio);
       alert('Gagal memutar audio preview.');
       setPlayingAudioId(null);
+      setAudioElement(null);
     };
+    audio.src = playableSrc;
+    audio.playbackRate = 1;
+    audio.defaultPlaybackRate = 1;
     audio.play().then(() => {
       setAudioElement(audio);
       setPlayingAudioId(item.id);
+    }).catch(() => {
+      releasePreviewAudio(audio);
+      setPlayingAudioId(null);
+      setAudioElement(null);
     });
   };
 
@@ -432,9 +551,10 @@ export const AdminScheduleDashboard: React.FC<AdminScheduleDashboardProps> = ({
 
     // Hentikan audio preview biasa jika sedang jalan
     if (audioElement) {
-      audioElement.pause();
+      releasePreviewAudio(audioElement);
       setAudioElement(null);
       setPlayingAudioId(null);
+      setUniversalPlaying(false);
     }
 
     cancelManualAnnouncement();
@@ -456,6 +576,7 @@ export const AdminScheduleDashboard: React.FC<AdminScheduleDashboardProps> = ({
 
         if (targetUrl) {
           await triggerManualScheduleAnnouncement(item, {
+            volume: testVolume,
             specificAudioUrl: targetUrl,
             specificAudioEnUrl: undefined,
             announcementType: 'custom_mp3',
@@ -474,6 +595,7 @@ export const AdminScheduleDashboard: React.FC<AdminScheduleDashboardProps> = ({
       // Opsi berdasarkan Jadwal Pemutaran (Waktu Pemicu: bilingual ID -> jeda 1.5s -> EN -> chime)
       const isPreOpenSlot = typeToPlay === 'slot_pre_open' || typeToPlay === 'gate_soon';
       await triggerManualScheduleAnnouncement(item, {
+        volume: testVolume,
         announcementType: typeToPlay,
         preferUploadedAudio: true,
         ...(isPreOpenSlot && !item.audioPreOpenUrl && appSettings?.universalPreOpenUrl
@@ -708,21 +830,47 @@ export const AdminScheduleDashboard: React.FC<AdminScheduleDashboardProps> = ({
             {appSettings?.universalPreOpenUrl && (
               <button
                 type="button"
-                onClick={() => {
+                onClick={async () => {
                   if (audioElement && universalPlaying) {
-                    audioElement.pause();
+                    releasePreviewAudio(audioElement);
+                    setAudioElement(null);
                     setUniversalPlaying(false);
                   } else {
-                    if (audioElement) audioElement.pause();
-                    const aud = new Audio(appSettings.universalPreOpenUrl);
-                    aud.onended = () => setUniversalPlaying(false);
+                    if (audioElement) {
+                      releasePreviewAudio(audioElement);
+                      setPlayingAudioId(null);
+                    }
+                    const playableSrc = await resolvePlayableAudioSrc(appSettings.universalPreOpenUrl!);
+                    await ensureAudioContextReady();
+                    const aud = new Audio();
+                    aud.preload = 'auto';
+                    audioMeterDetachRef.current = connectAudioElementToMeter(
+                      aud,
+                      testVolume,
+                      appSettings.universalPreOpenFileName || 'Audio Universal',
+                      playableSrc
+                    );
+                    aud.onended = () => {
+                      releasePreviewAudio(aud);
+                      setAudioElement(null);
+                      setUniversalPlaying(false);
+                    };
                     aud.onerror = () => {
+                      releasePreviewAudio(aud);
+                      setAudioElement(null);
                       alert('Gagal memutar audio universal.');
                       setUniversalPlaying(false);
                     };
+                    aud.src = playableSrc;
+                    aud.playbackRate = 1;
+                    aud.defaultPlaybackRate = 1;
                     aud.play().then(() => {
                       setAudioElement(aud);
                       setUniversalPlaying(true);
+                    }).catch(() => {
+                      releasePreviewAudio(aud);
+                      setAudioElement(null);
+                      setUniversalPlaying(false);
                     });
                   }
                 }}
@@ -745,6 +893,210 @@ export const AdminScheduleDashboard: React.FC<AdminScheduleDashboardProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Set Volume Siaran PIDS & Penutup Otomatis ("Kami Siap Melayani Sepenuh Hati") */}
+      <div className="bg-[#071530] border border-blue-700/80 rounded-2xl p-4 sm:p-5 shadow-xl space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-blue-900/70">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-xl bg-blue-600/20 border border-blue-400/50 text-cyan-300 flex items-center justify-center flex-shrink-0">
+              <Volume2 className="w-5 h-5" />
+            </div>
+            <div className="min-w-0">
+              <h3 className="text-sm sm:text-base font-black text-white tracking-wide">
+                Set Volume Siaran &amp; Akhiran Audio
+              </h3>
+              <p className="text-[11px] text-blue-200/75 mt-0.5">
+                Mengatur volume utama seluruh display PIDS sekaligus menurunkan volume otomatis saat frasa penutup &ldquo;Kami siap melayani sepenuh hati&rdquo;.
+              </p>
+            </div>
+          </div>
+
+          <div className="text-xs font-mono tabular-nums text-slate-300 flex items-center gap-2 self-end sm:self-center flex-shrink-0">
+            {volumeSaveStatus === 'saving' ? (
+              <span className="text-amber-300">Menyimpan ke PIDS...</span>
+            ) : volumeSaveStatus === 'saved' ? (
+              <span className="text-emerald-300 flex items-center gap-1">
+                <CheckCircle className="w-3.5 h-3.5" />
+                Tersimpan &amp; Sinkron TV PIDS
+              </span>
+            ) : (
+              <span className="text-blue-300/80">Sinkron ke seluruh layar PIDS</span>
+            )}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          {/* Kolom 1: Master Volume Utama */}
+          <div className="bg-[#050f24] border border-blue-900/80 rounded-xl p-3.5 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <div className="text-xs font-bold text-white">Volume Utama Siaran (Master)</div>
+                <div className="text-[11px] text-slate-400">Berlaku untuk siaran otomatis TV &amp; uji putar Admin</div>
+              </div>
+              <div className="text-right font-mono tabular-nums">
+                <span className="text-lg font-black text-cyan-300">{Math.round(testVolume * 100)}%</span>
+                <span className="block text-[10px] text-slate-400">
+                  {(20 * Math.log10(Math.max(0.01, testVolume))).toFixed(1)} dB
+                </span>
+              </div>
+            </div>
+
+            <input
+              type="range"
+              min={10}
+              max={100}
+              step={1}
+              value={Math.round(testVolume * 100)}
+              onChange={(e) => handleMasterVolumeChange(Number(e.target.value) / 100)}
+              className="w-full accent-cyan-400 cursor-pointer"
+              aria-label="Master Volume Siaran PIDS"
+            />
+
+            <div className="flex items-center justify-between gap-1.5 flex-wrap">
+              {[50, 70, 80, 90, 100].map((pct) => {
+                const isSelected = Math.round(testVolume * 100) === pct;
+                return (
+                  <button
+                    key={pct}
+                    type="button"
+                    onClick={() => handleMasterVolumeChange(pct / 100, true)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-mono font-bold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                      isSelected
+                        ? 'bg-cyan-500 text-slate-950'
+                        : 'bg-slate-800/90 hover:bg-slate-700 text-slate-300 border border-slate-700'
+                    }`}
+                  >
+                    {pct}%
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Kolom 2: Pengatur Volume Akhiran ("Kami siap melayani sepenuh hati") */}
+          <div className="bg-[#050f24] border border-blue-900/80 rounded-xl p-3.5 space-y-3">
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <div className="text-xs font-bold text-white">
+                  Redam Otomatis Akhiran (&ldquo;Kami Siap Melayani Sepenuh Hati&rdquo;)
+                </div>
+                <div className="text-[11px] text-slate-400 mt-0.5">
+                  Turun halus di {tailDuckingSeconds.toFixed(1)} detik terakhir sebelum audio selesai
+                </div>
+              </div>
+
+              <label className="relative inline-flex items-center cursor-pointer select-none flex-shrink-0">
+                <input
+                  type="checkbox"
+                  checked={tailDuckingEnabled}
+                  onChange={(e) => handleToggleTailDucking(e.target.checked)}
+                  className="sr-only peer"
+                />
+                <div className="w-11 h-6 bg-slate-800 rounded-full peer peer-checked:after:translate-x-5 after:content-[''] after:absolute after:top-[2px] after:left-[3px] after:bg-white after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-emerald-500 border border-slate-700 peer-checked:border-emerald-400" />
+                <span className="ml-2 text-xs font-mono font-bold text-white min-w-[32px]">
+                  {tailDuckingEnabled ? 'ON' : 'OFF'}
+                </span>
+              </label>
+            </div>
+
+            <div className={`space-y-3 transition-opacity ${tailDuckingEnabled ? 'opacity-100' : 'opacity-45 pointer-events-none'}`}>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <div className="flex items-center justify-between text-[11px] mb-1">
+                    <span className="text-slate-300 font-semibold">Volume Akhiran</span>
+                    <span className="font-mono tabular-nums font-bold text-emerald-300">
+                      {tailDuckingPercent}% ({(20 * Math.log10(Math.max(0.01, tailDuckingPercent / 100))).toFixed(1)} dB)
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={5}
+                    max={100}
+                    step={1}
+                    value={tailDuckingPercent}
+                    onChange={(e) => handleTailPercentChange(Number(e.target.value))}
+                    className="w-full accent-emerald-400 cursor-pointer"
+                    aria-label="Persentase Volume Akhiran"
+                  />
+                </div>
+
+                <div>
+                  <div className="flex items-center justify-between text-[11px] mb-1">
+                    <span className="text-slate-300 font-semibold">Mulai Sblm Selesai</span>
+                    <span className="font-mono tabular-nums font-bold text-cyan-300">
+                      {tailDuckingSeconds.toFixed(1)} dtk
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={1.0}
+                    max={12.0}
+                    step={0.5}
+                    value={tailDuckingSeconds}
+                    onChange={(e) => handleTailSecondsChange(Number(e.target.value))}
+                    className="w-full accent-cyan-400 cursor-pointer"
+                    aria-label="Durasi Akhiran Sebelum Audio Selesai"
+                  />
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-2 flex-wrap pt-0.5">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  {[
+                    { pct: 10, label: '10% (-20 dB)' },
+                    { pct: 25, label: '25% (-12 dB)' },
+                    { pct: 52, label: '52% (-5,7 dB)' },
+                    { pct: 100, label: '100%' },
+                  ].map((preset) => (
+                    <button
+                      key={preset.pct}
+                      type="button"
+                      onClick={() => handleTailPercentChange(preset.pct, true)}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-mono font-bold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                        tailDuckingPercent === preset.pct
+                          ? 'bg-emerald-500 text-slate-950'
+                          : 'bg-slate-800/90 hover:bg-slate-700 text-slate-300 border border-slate-700'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={() => handleTailSecondsChange(6, true)}
+                    className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-slate-800/70 hover:bg-slate-700 text-blue-200 border border-blue-900/70 cursor-pointer whitespace-nowrap shrink-0"
+                    title="Kembalikan waktu mulai ke default 6 detik sebelum selesai"
+                  >
+                    Default 6 dtk
+                  </button>
+                </div>
+
+                <div className="text-[11px] font-mono tabular-nums text-slate-300">
+                  Output akhir: <strong className="text-white">{Math.round(testVolume * tailDuckingPercent)}%</strong>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Monitor Desibel Volume Audio (Live dBFS Meter & Server LUFS/Peak Scanner) */}
+      <AdminAudioDecibelMonitor
+        schedules={internalSchedules}
+        appSettings={appSettings}
+        testVolume={testVolume}
+        onTestVolumeChange={(vol) => handleMasterVolumeChange(vol)}
+        externalActivePlaying={Boolean(manualPlayingScheduleId || playingAudioId || universalPlaying)}
+        onStopAllAudio={() => {
+          handleStopManualAnnouncement();
+          if (audioElement) {
+            releasePreviewAudio(audioElement);
+            setAudioElement(null);
+          }
+          setPlayingAudioId(null);
+          setUniversalPlaying(false);
+        }}
+      />
 
       {/* Control Bar: Search & Action Buttons */}
       <div className="bg-[#091735] border border-blue-700/80 sm:border-2 rounded-2xl p-3 sm:p-4 flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3 shadow-xl">

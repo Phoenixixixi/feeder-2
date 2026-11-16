@@ -34,6 +34,11 @@ import {
   AudioSlot,
   AudioLanguage,
 } from '../services/scheduleService';
+import {
+  attachTailVolumeDucking,
+  enforceExactPlaybackSpeed,
+  resolvePlayableAudioSrc,
+} from '../utils/audioAlert';
 
 export type AudioEventSlot = 'pre_open' | 'gate_open' | 'closing' | 'new_custom' | string;
 
@@ -109,9 +114,24 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
   const [selectedPresetIdx, setSelectedPresetIdx] = useState<number | 'custom'>(0);
 
   const audioPlayerRef = useRef<HTMLAudioElement | null>(null);
+  const tailDuckingCleanupRef = useRef<(() => void) | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const recordedChunksRef = useRef<Blob[]>([]);
   const recordingTimerRef = useRef<any>(null);
+
+  useEffect(() => {
+    return () => {
+      if (tailDuckingCleanupRef.current) {
+        tailDuckingCleanupRef.current();
+        tailDuckingCleanupRef.current = null;
+      }
+      if (audioPlayerRef.current) {
+        audioPlayerRef.current.pause();
+        audioPlayerRef.current.removeAttribute('src');
+        audioPlayerRef.current.load();
+      }
+    };
+  }, []);
 
   const cleanNo = schedule.whooshTrainNo.replace(/[^a-zA-Z0-9]/g, '_');
   const trainInfo = evaluateTrainStatus(schedule, new Date());
@@ -340,25 +360,32 @@ export const AudioUploadModal: React.FC<AudioUploadModalProps> = ({
     }
   };
 
-  const togglePlayPreview = () => {
+  const togglePlayPreview = async () => {
     if (!previewAudioUrl) return;
 
-    if (!audioPlayerRef.current) {
-      audioPlayerRef.current = new Audio(previewAudioUrl);
-      audioPlayerRef.current.onended = () => setIsPlaying(false);
-    } else {
-      audioPlayerRef.current.src = previewAudioUrl;
-    }
-
-    if (isPlaying) {
+    if (isPlaying && audioPlayerRef.current) {
       audioPlayerRef.current.pause();
       setIsPlaying(false);
-    } else {
-      audioPlayerRef.current.play().then(() => setIsPlaying(true)).catch((e) => {
-        console.warn('Playback error:', e);
-        setIsPlaying(false);
-      });
+      return;
     }
+
+    const playableSrc = await resolvePlayableAudioSrc(previewAudioUrl);
+
+    if (!audioPlayerRef.current) {
+      audioPlayerRef.current = new Audio(playableSrc);
+      audioPlayerRef.current.onended = () => setIsPlaying(false);
+      enforceExactPlaybackSpeed(audioPlayerRef.current);
+      tailDuckingCleanupRef.current = attachTailVolumeDucking(audioPlayerRef.current, 1);
+    } else {
+      audioPlayerRef.current.src = playableSrc;
+    }
+    audioPlayerRef.current.playbackRate = 1;
+    audioPlayerRef.current.defaultPlaybackRate = 1;
+
+    audioPlayerRef.current.play().then(() => setIsPlaying(true)).catch((e) => {
+      console.warn('Playback error:', e);
+      setIsPlaying(false);
+    });
   };
 
   // Save Audio Handler (Supports standard slots & new/existing custom slots with ID / EN languages)

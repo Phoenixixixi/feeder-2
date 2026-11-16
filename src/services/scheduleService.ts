@@ -6,6 +6,10 @@ export type AudioLanguage = 'id' | 'en';
 
 export interface AppSettings {
   gateAnimationEnabled: boolean;
+  masterVolume?: number;
+  tailDuckingEnabled?: boolean;
+  tailDuckingPercent?: number;
+  tailDuckingSeconds?: number;
   universalPreOpenUrl?: string;
   universalPreOpenFileName?: string;
   universalPreOpenEnUrl?: string;
@@ -26,6 +30,10 @@ const subscribers = new Set<(schedules: FeederSchedule[]) => void>();
 // In-memory app settings cache
 let inMemorySettings: AppSettings = {
   gateAnimationEnabled: false,
+  masterVolume: 0.8,
+  tailDuckingEnabled: true,
+  tailDuckingPercent: 10,
+  tailDuckingSeconds: 6,
   universalPreOpenUrl: '',
   universalPreOpenFileName: undefined,
   universalPreOpenEnUrl: '',
@@ -1139,6 +1147,20 @@ export function subscribeAppSettings(
 
       inMemorySettings = {
         gateAnimationEnabled: data.gateAnimationEnabled === true,
+        masterVolume:
+          typeof data.masterVolume === 'number' && Number.isFinite(data.masterVolume)
+            ? data.masterVolume
+            : 0.8,
+        tailDuckingEnabled:
+          typeof data.tailDuckingEnabled === 'boolean' ? data.tailDuckingEnabled : true,
+        tailDuckingPercent:
+          typeof data.tailDuckingPercent === 'number' && Number.isFinite(data.tailDuckingPercent)
+            ? data.tailDuckingPercent
+            : 10,
+        tailDuckingSeconds:
+          typeof data.tailDuckingSeconds === 'number' && Number.isFinite(data.tailDuckingSeconds)
+            ? data.tailDuckingSeconds
+            : 6,
         universalPreOpenUrl: data.universalPreOpenUrl || '',
         universalPreOpenFileName: data.universalPreOpenFileName || undefined,
         universalPreOpenEnUrl: data.universalPreOpenEnUrl || '',

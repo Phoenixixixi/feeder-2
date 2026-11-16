@@ -6,9 +6,203 @@
 import { FeederSchedule } from '../data/scheduleData';
 
 let audioCtx: AudioContext | null = null;
+let masterSafetyNode: DynamicsCompressorNode | null = null;
+let meterAnalyserNode: AnalyserNode | null = null;
+let meterTimeDomainBuf: Float32Array<ArrayBuffer> | null = null;
 let activeAudioElement: HTMLAudioElement | null = null;
+let activeAudioMeterCleanup: (() => void) | null = null;
 let activeBufferSource: AudioBufferSourceNode | null = null;
+let activePlayToken = 0;
+let activeChimeCleanups = new Set<() => void>();
 let isAudioUnlocked = false;
+
+export interface TailDuckingConfig {
+  enabled: boolean;
+  tailPercent: number; // 5 - 100 (% dari volume normal saat frasa penutup diputar, 10% = -20 dB)
+  tailSeconds: number; // 1.0 - 15.0 (detik sebelum akhir audio)
+}
+
+let tailDuckingConfig: TailDuckingConfig = {
+  enabled: true,
+  tailPercent: 10,
+  tailSeconds: 6,
+};
+
+export function setTailDuckingConfig(partial: Partial<TailDuckingConfig>): TailDuckingConfig {
+  const nextPercent =
+    typeof partial.tailPercent === 'number' && Number.isFinite(partial.tailPercent)
+      ? Math.max(5, Math.min(100, Math.round(partial.tailPercent)))
+      : tailDuckingConfig.tailPercent;
+  const nextSeconds =
+    typeof partial.tailSeconds === 'number' && Number.isFinite(partial.tailSeconds)
+      ? Math.max(1.0, Math.min(15.0, Number(partial.tailSeconds.toFixed(2))))
+      : tailDuckingConfig.tailSeconds;
+  tailDuckingConfig = {
+    enabled: typeof partial.enabled === 'boolean' ? partial.enabled : tailDuckingConfig.enabled,
+    tailPercent: nextPercent,
+    tailSeconds: nextSeconds,
+  };
+  return { ...tailDuckingConfig };
+}
+
+export function getTailDuckingConfig(): TailDuckingConfig {
+  return { ...tailDuckingConfig };
+}
+
+export interface AudioMeterReading {
+  isActive: boolean;
+  rmsDbfs: number;
+  peakDbfs: number;
+  maxPeakHoldDbfs: number;
+  label: string;
+  sourceType: 'none' | 'chime' | 'mp3' | 'mp3_webaudio';
+}
+
+const meterSubscribers = new Set<(reading: AudioMeterReading) => void>();
+let meterActiveCount = 0;
+let meterCurrentLabel = '';
+let meterSourceType: AudioMeterReading['sourceType'] = 'none';
+let meterMaxPeakHold = -60;
+let meterRafId: number | null = null;
+let meterLastEmitAt = 0;
+let meterLastActiveAt = 0;
+
+function emitMeterReading(reading: AudioMeterReading) {
+  meterSubscribers.forEach((cb) => {
+    try {
+      cb(reading);
+    } catch {
+      // ignore subscriber errors
+    }
+  });
+}
+
+function getMeterAnalyserNode(ctx: AudioContext): AnalyserNode {
+  if (!meterAnalyserNode || meterAnalyserNode.context !== ctx) {
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 1024;
+    analyser.smoothingTimeConstant = 0.25;
+    meterAnalyserNode = analyser;
+    meterTimeDomainBuf = new Float32Array(new ArrayBuffer(analyser.fftSize * 4));
+  }
+  return meterAnalyserNode;
+}
+
+function startMeterLoop() {
+  if (typeof window === 'undefined' || meterRafId !== null || meterSubscribers.size === 0) {
+    return;
+  }
+
+  const tick = () => {
+    meterRafId = null;
+    if (meterSubscribers.size === 0) return;
+
+    const now = performance.now();
+    const recentlyActive = meterActiveCount > 0 || now - meterLastActiveAt < 350;
+
+    if (!recentlyActive) {
+      emitMeterReading({
+        isActive: false,
+        rmsDbfs: -60,
+        peakDbfs: -60,
+        maxPeakHoldDbfs: meterMaxPeakHold,
+        label: '',
+        sourceType: 'none',
+      });
+      return;
+    }
+
+    if (now - meterLastEmitAt >= 35 && audioCtx && meterAnalyserNode && meterTimeDomainBuf) {
+      meterLastEmitAt = now;
+      meterAnalyserNode.getFloatTimeDomainData(meterTimeDomainBuf);
+
+      let sumSq = 0;
+      let peak = 0;
+      for (let i = 0; i < meterTimeDomainBuf.length; i++) {
+        const s = meterTimeDomainBuf[i];
+        sumSq += s * s;
+        const abs = Math.abs(s);
+        if (abs > peak) peak = abs;
+      }
+
+      const rms = Math.sqrt(sumSq / meterTimeDomainBuf.length);
+      const rmsDbfs = rms > 1e-4 ? Math.max(-60, Math.min(0, 20 * Math.log10(rms))) : -60;
+      const peakDbfs = peak > 1e-4 ? Math.max(-60, Math.min(6, 20 * Math.log10(peak))) : -60;
+
+      if (peakDbfs > meterMaxPeakHold && meterActiveCount > 0) {
+        meterMaxPeakHold = peakDbfs;
+      }
+
+      emitMeterReading({
+        isActive: meterActiveCount > 0,
+        rmsDbfs: Number(rmsDbfs.toFixed(1)),
+        peakDbfs: Number(peakDbfs.toFixed(1)),
+        maxPeakHoldDbfs: Number(meterMaxPeakHold.toFixed(1)),
+        label: meterCurrentLabel,
+        sourceType: meterActiveCount > 0 ? meterSourceType : 'none',
+      });
+    }
+
+    meterRafId = window.requestAnimationFrame(tick);
+  };
+
+  meterRafId = window.requestAnimationFrame(tick);
+}
+
+function beginMeterSession(sourceType: AudioMeterReading['sourceType'], label: string): () => void {
+  meterActiveCount++;
+  meterSourceType = sourceType;
+  meterCurrentLabel = label;
+  meterLastActiveAt = performance.now();
+  startMeterLoop();
+
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    meterActiveCount = Math.max(0, meterActiveCount - 1);
+    meterLastActiveAt = performance.now();
+    if (meterActiveCount === 0) {
+      meterSourceType = 'none';
+      meterCurrentLabel = '';
+    }
+    startMeterLoop();
+  };
+}
+
+export function subscribeAudioMeter(callback: (reading: AudioMeterReading) => void): () => void {
+  meterSubscribers.add(callback);
+  callback({
+    isActive: meterActiveCount > 0,
+    rmsDbfs: -60,
+    peakDbfs: -60,
+    maxPeakHoldDbfs: meterMaxPeakHold,
+    label: meterCurrentLabel,
+    sourceType: meterActiveCount > 0 ? meterSourceType : 'none',
+  });
+  if (meterActiveCount > 0) {
+    startMeterLoop();
+  }
+  return () => {
+    meterSubscribers.delete(callback);
+    if (meterSubscribers.size === 0 && meterRafId !== null && typeof window !== 'undefined') {
+      window.cancelAnimationFrame(meterRafId);
+      meterRafId = null;
+    }
+  };
+}
+
+export function resetAudioMeterPeakHold(): void {
+  meterMaxPeakHold = -60;
+  emitMeterReading({
+    isActive: meterActiveCount > 0,
+    rmsDbfs: -60,
+    peakDbfs: -60,
+    maxPeakHoldDbfs: -60,
+    label: meterCurrentLabel,
+    sourceType: meterActiveCount > 0 ? meterSourceType : 'none',
+  });
+}
 
 function getAudioContext(): AudioContext {
   if (!audioCtx) {
@@ -16,12 +210,307 @@ function getAudioContext(): AudioContext {
       window.AudioContext ||
       (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     audioCtx = new AudioContextClass();
+    masterSafetyNode = null;
+    meterAnalyserNode = null;
   }
   // Safari / WebKit can enter 'suspended' or 'interrupted' state
   if (audioCtx.state === 'suspended' || (audioCtx.state as string) === 'interrupted') {
     audioCtx.resume().catch(() => {});
   }
   return audioCtx;
+}
+
+/**
+ * Master DynamicsCompressorNode acting as a transparent peak safety limiter
+ * so overlapping Web Audio chime harmonics or fallback buffers cannot clip into a TV/mixer.
+ */
+function getMasterSafetyNode(ctx: AudioContext): AudioNode {
+  if (!masterSafetyNode || masterSafetyNode.context !== ctx) {
+    const comp = ctx.createDynamicsCompressor();
+    comp.threshold.setValueAtTime(-6, ctx.currentTime);
+    comp.knee.setValueAtTime(6, ctx.currentTime);
+    comp.ratio.setValueAtTime(12, ctx.currentTime);
+    comp.attack.setValueAtTime(0.002, ctx.currentTime);
+    comp.release.setValueAtTime(0.15, ctx.currentTime);
+    comp.connect(ctx.destination);
+    comp.connect(getMeterAnalyserNode(ctx));
+    masterSafetyNode = comp;
+  }
+  return masterSafetyNode;
+}
+
+export async function ensureAudioContextReady(): Promise<AudioContext | null> {
+  if (typeof window === 'undefined') return null;
+  try {
+    const ctx = getAudioContext();
+    if (ctx.state === 'suspended' || (ctx.state as string) === 'interrupted') {
+      await ctx.resume().catch(() => {});
+    }
+    return ctx;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Locks an HTMLAudioElement strictly to 1.0x native playback speed and pitch preservation
+ * so browser/extension rate shifts or stream glitches cannot speed up speech.
+ */
+export function enforceExactPlaybackSpeed(audio: HTMLAudioElement): () => void {
+  const lockRate = () => {
+    try {
+      if (audio.defaultPlaybackRate !== 1) {
+        audio.defaultPlaybackRate = 1;
+      }
+      if (audio.playbackRate !== 1) {
+        audio.playbackRate = 1;
+      }
+      const anyAudio = audio as unknown as {
+        preservesPitch?: boolean;
+        mozPreservesPitch?: boolean;
+        webkitPreservesPitch?: boolean;
+      };
+      if (anyAudio.preservesPitch !== undefined) anyAudio.preservesPitch = true;
+      if (anyAudio.mozPreservesPitch !== undefined) anyAudio.mozPreservesPitch = true;
+      if (anyAudio.webkitPreservesPitch !== undefined) anyAudio.webkitPreservesPitch = true;
+    } catch {
+      // ignore
+    }
+  };
+
+  lockRate();
+  audio.addEventListener('loadedmetadata', lockRate);
+  audio.addEventListener('play', lockRate);
+  audio.addEventListener('playing', lockRate);
+  audio.addEventListener('ratechange', lockRate);
+
+  return () => {
+    audio.removeEventListener('loadedmetadata', lockRate);
+    audio.removeEventListener('play', lockRate);
+    audio.removeEventListener('playing', lockRate);
+    audio.removeEventListener('ratechange', lockRate);
+  };
+}
+
+function shouldUseAnonymousCors(url?: string): boolean {
+  if (!url) return false;
+  if (url.startsWith('blob:') || url.startsWith('data:') || url.startsWith('/')) {
+    return false;
+  }
+  try {
+    const parsed = new URL(url, window.location.href);
+    return parsed.origin !== window.location.origin;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Smoothly attenuates the last `tailSeconds` (the "Kami siap melayani sepenuh hati" closing phrase)
+ * so it matches the main announcement loudness without sudden speaker spikes.
+ */
+export function attachTailVolumeDucking(
+  audio: HTMLAudioElement,
+  baseVolume: number,
+  gainNode?: GainNode,
+  ctx?: AudioContext
+): () => void {
+  const safeBase = Math.max(0, Math.min(1, baseVolume));
+  let isDucking = false;
+  let rampTimer: ReturnType<typeof setInterval> | null = null;
+  let pollTimer: ReturnType<typeof setInterval> | null = null;
+  let disposed = false;
+
+  const stopRamp = () => {
+    if (rampTimer !== null) {
+      clearInterval(rampTimer);
+      rampTimer = null;
+    }
+  };
+
+  const applyVolumeSmooth = (targetVol: number, immediate = false) => {
+    if (disposed) return;
+    const clampedTarget = Math.max(0, Math.min(1, targetVol));
+    if (gainNode && ctx) {
+      try {
+        if (immediate) {
+          gainNode.gain.setValueAtTime(clampedTarget, ctx.currentTime);
+        } else {
+          gainNode.gain.setTargetAtTime(clampedTarget, ctx.currentTime, 0.025);
+        }
+        return;
+      } catch {
+        // fallback to audio.volume
+      }
+    }
+
+    stopRamp();
+    if (immediate) {
+      audio.volume = clampedTarget;
+      return;
+    }
+
+    const startVol = audio.volume;
+    const steps = 4;
+    let step = 0;
+    rampTimer = setInterval(() => {
+      if (disposed) {
+        stopRamp();
+        return;
+      }
+      step++;
+      const progress = Math.min(1, step / steps);
+      audio.volume = Math.max(0, Math.min(1, startVol + (clampedTarget - startVol) * progress));
+      if (step >= steps) {
+        stopRamp();
+      }
+    }, 18);
+  };
+
+  const evaluatePosition = () => {
+    if (disposed) return;
+    const cfg = tailDuckingConfig;
+    const dur = audio.duration;
+    const canDuck =
+      cfg.enabled &&
+      cfg.tailPercent < 100 &&
+      Number.isFinite(dur) &&
+      dur >= Math.max(8, cfg.tailSeconds + 3);
+
+    const inTailWindow = canDuck && audio.currentTime >= dur - cfg.tailSeconds;
+
+    if (inTailWindow && !isDucking) {
+      isDucking = true;
+      applyVolumeSmooth(safeBase * (cfg.tailPercent / 100));
+    } else if (!inTailWindow && isDucking) {
+      isDucking = false;
+      applyVolumeSmooth(safeBase);
+    }
+  };
+
+  const onPlay = () => {
+    evaluatePosition();
+    if (pollTimer === null) {
+      pollTimer = setInterval(evaluatePosition, 60);
+    }
+  };
+
+  const onPauseOrEnded = () => {
+    if (pollTimer !== null) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    if (audio.ended || audio.currentTime === 0) {
+      isDucking = false;
+      applyVolumeSmooth(safeBase, true);
+    }
+  };
+
+  audio.addEventListener('timeupdate', evaluatePosition);
+  audio.addEventListener('seeked', evaluatePosition);
+  audio.addEventListener('play', onPlay);
+  audio.addEventListener('playing', onPlay);
+  audio.addEventListener('pause', onPauseOrEnded);
+  audio.addEventListener('ended', onPauseOrEnded);
+
+  if (!audio.paused) {
+    onPlay();
+  }
+
+  return () => {
+    disposed = true;
+    stopRamp();
+    if (pollTimer !== null) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    audio.removeEventListener('timeupdate', evaluatePosition);
+    audio.removeEventListener('seeked', evaluatePosition);
+    audio.removeEventListener('play', onPlay);
+    audio.removeEventListener('playing', onPlay);
+    audio.removeEventListener('pause', onPauseOrEnded);
+    audio.removeEventListener('ended', onPauseOrEnded);
+  };
+}
+
+/**
+ * Connects an HTMLAudioElement to the Admin Decibel Meter ONLY when a meter UI is actively subscribed.
+ * Leaves Smart TV PIDS displays untouched with zero-overhead native <audio> playback.
+ * Passes MP3 directly to ctx.destination (bypassing DynamicsCompressorNode) to keep timing/dynamics 100% original.
+ */
+export function connectAudioElementToMeter(
+  audio: HTMLAudioElement,
+  volume = 0.85,
+  label = 'Audio MP3',
+  targetUrl?: string
+): () => void {
+  const cleanupRateLock = enforceExactPlaybackSpeed(audio);
+  const safeVol = Math.max(0, Math.min(1, volume));
+  if (meterSubscribers.size === 0) {
+    audio.volume = safeVol;
+    const cleanupDucking = attachTailVolumeDucking(audio, safeVol);
+    let cleanedNative = false;
+    const cleanupNative = () => {
+      if (cleanedNative) return;
+      cleanedNative = true;
+      cleanupRateLock();
+      cleanupDucking();
+    };
+    audio.addEventListener('ended', cleanupNative, { once: true });
+    audio.addEventListener('error', cleanupNative, { once: true });
+    return cleanupNative;
+  }
+
+  try {
+    const ctx = getAudioContext();
+    if (ctx.state === 'suspended') {
+      ctx.resume().catch(() => {});
+    }
+    if (shouldUseAnonymousCors(targetUrl || audio.src)) {
+      audio.crossOrigin = 'anonymous';
+    } else {
+      audio.removeAttribute('crossorigin');
+    }
+    audio.volume = 1;
+
+    const mediaSource = ctx.createMediaElementSource(audio);
+    const gainNode = ctx.createGain();
+    gainNode.gain.setValueAtTime(safeVol, ctx.currentTime);
+
+    const analyser = getMeterAnalyserNode(ctx);
+
+    mediaSource.connect(gainNode);
+    gainNode.connect(analyser);
+    gainNode.connect(ctx.destination);
+
+    const cleanupDucking = attachTailVolumeDucking(audio, safeVol, gainNode, ctx);
+    const endSession = beginMeterSession('mp3', label);
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      cleanupRateLock();
+      cleanupDucking();
+      endSession();
+      try {
+        mediaSource.disconnect();
+        gainNode.disconnect();
+      } catch {
+        // ignore
+      }
+    };
+
+    audio.addEventListener('ended', cleanup, { once: true });
+    audio.addEventListener('error', cleanup, { once: true });
+    return cleanup;
+  } catch {
+    audio.volume = safeVol;
+    const cleanupDucking = attachTailVolumeDucking(audio, safeVol);
+    return () => {
+      cleanupRateLock();
+      cleanupDucking();
+    };
+  }
 }
 
 /**
@@ -139,6 +628,22 @@ function releaseAudioElement(audio: HTMLAudioElement | null): void {
  * Stops any currently active announcement audio or speech synthesis.
  */
 export function stopCurrentAlertAudio(): void {
+  activePlayToken++;
+  if (activeChimeCleanups.size > 0) {
+    const cleanups = Array.from(activeChimeCleanups);
+    activeChimeCleanups.clear();
+    for (const cleanup of cleanups) {
+      try {
+        cleanup();
+      } catch {
+        // ignore
+      }
+    }
+  }
+  if (activeAudioMeterCleanup) {
+    activeAudioMeterCleanup();
+    activeAudioMeterCleanup = null;
+  }
   if (activeAudioElement) {
     releaseAudioElement(activeAudioElement);
     activeAudioElement = null;
@@ -177,6 +682,9 @@ export function playStationChime(volume = 0.8): Promise<void> {
         { freq: 1318.51, time: 1.1, duration: 0.9 }, // E6
       ];
 
+      const oscNodes: OscillatorNode[] = [];
+      const gainNodes: GainNode[] = [];
+
       notes.forEach(({ freq, time, duration }) => {
         // Oscillator 1 (Warm tone)
         const osc = ctx.createOscillator();
@@ -192,29 +700,70 @@ export function playStationChime(volume = 0.8): Promise<void> {
         oscOvertone.type = 'triangle';
         oscOvertone.frequency.setValueAtTime(freq * 2, now + time);
 
-        // Natural chime envelope
+        // Balanced chime envelope aligned with -23 LUFS normalized announcements
+        const safeVol = Math.max(0, Math.min(1, volume));
         gain.gain.setValueAtTime(0.0001, now + time);
-        gain.gain.exponentialRampToValueAtTime(volume * 0.4, now + time + 0.04);
+        gain.gain.exponentialRampToValueAtTime(Math.max(0.0002, safeVol * 0.15), now + time + 0.04);
         gain.gain.exponentialRampToValueAtTime(0.0001, now + time + duration);
 
         gainOvertone.gain.setValueAtTime(0.0001, now + time);
-        gainOvertone.gain.exponentialRampToValueAtTime(volume * 0.15, now + time + 0.03);
+        gainOvertone.gain.exponentialRampToValueAtTime(Math.max(0.0002, safeVol * 0.045), now + time + 0.03);
         gainOvertone.gain.exponentialRampToValueAtTime(0.0001, now + time + duration * 0.7);
 
+        const safetyDest = getMasterSafetyNode(ctx);
         osc.connect(gain);
-        gain.connect(ctx.destination);
+        gain.connect(safetyDest);
 
         oscOvertone.connect(gainOvertone);
-        gainOvertone.connect(ctx.destination);
+        gainOvertone.connect(safetyDest);
 
         osc.start(now + time);
         osc.stop(now + time + duration);
 
         oscOvertone.start(now + time);
         oscOvertone.stop(now + time + duration);
+
+        oscNodes.push(osc, oscOvertone);
+        gainNodes.push(gain, gainOvertone);
       });
 
-      setTimeout(() => {
+      const endMeter = beginMeterSession('chime', 'Bell Stasiun Pembuka');
+      let finished = false;
+      let timerId: ReturnType<typeof setTimeout> | null = null;
+
+      const cleanupChime = () => {
+        if (finished) return;
+        finished = true;
+        activeChimeCleanups.delete(cleanupChime);
+        if (timerId !== null) {
+          clearTimeout(timerId);
+          timerId = null;
+        }
+        for (const osc of oscNodes) {
+          try {
+            osc.stop();
+            osc.disconnect();
+          } catch {
+            // ignore
+          }
+        }
+        for (const g of gainNodes) {
+          try {
+            g.disconnect();
+          } catch {
+            // ignore
+          }
+        }
+        endMeter();
+        resolve();
+      };
+
+      activeChimeCleanups.add(cleanupChime);
+      timerId = setTimeout(() => {
+        if (finished) return;
+        finished = true;
+        activeChimeCleanups.delete(cleanupChime);
+        endMeter();
         resolve();
       }, 2100);
     } catch (err) {
@@ -240,6 +789,9 @@ export function playStationClosingChime(volume = 0.8): Promise<void> {
         { freq: 659.25, time: 1.0, duration: 1.1 },   // E5 (resonant concluding tone)
       ];
 
+      const oscNodes: OscillatorNode[] = [];
+      const gainNodes: GainNode[] = [];
+
       notes.forEach(({ freq, time, duration }) => {
         const osc = ctx.createOscillator();
         const gain = ctx.createGain();
@@ -252,26 +804,67 @@ export function playStationClosingChime(volume = 0.8): Promise<void> {
         oscOvertone.type = 'triangle';
         oscOvertone.frequency.setValueAtTime(freq * 2, now + time);
 
+        const safeVol = Math.max(0, Math.min(1, volume));
         gain.gain.setValueAtTime(0.0001, now + time);
-        gain.gain.exponentialRampToValueAtTime(volume * 0.38, now + time + 0.04);
+        gain.gain.exponentialRampToValueAtTime(Math.max(0.0002, safeVol * 0.14), now + time + 0.04);
         gain.gain.exponentialRampToValueAtTime(0.0001, now + time + duration);
 
         gainOvertone.gain.setValueAtTime(0.0001, now + time);
-        gainOvertone.gain.exponentialRampToValueAtTime(volume * 0.14, now + time + 0.03);
+        gainOvertone.gain.exponentialRampToValueAtTime(Math.max(0.0002, safeVol * 0.04), now + time + 0.03);
         gainOvertone.gain.exponentialRampToValueAtTime(0.0001, now + time + duration * 0.7);
 
+        const safetyDest = getMasterSafetyNode(ctx);
         osc.connect(gain);
-        gain.connect(ctx.destination);
+        gain.connect(safetyDest);
         oscOvertone.connect(gainOvertone);
-        gainOvertone.connect(ctx.destination);
+        gainOvertone.connect(safetyDest);
 
         osc.start(now + time);
         osc.stop(now + time + duration);
         oscOvertone.start(now + time);
         oscOvertone.stop(now + time + duration);
+
+        oscNodes.push(osc, oscOvertone);
+        gainNodes.push(gain, gainOvertone);
       });
 
-      setTimeout(() => {
+      const endMeter = beginMeterSession('chime', 'Bell Stasiun Penutup');
+      let finished = false;
+      let timerId: ReturnType<typeof setTimeout> | null = null;
+
+      const cleanupChime = () => {
+        if (finished) return;
+        finished = true;
+        activeChimeCleanups.delete(cleanupChime);
+        if (timerId !== null) {
+          clearTimeout(timerId);
+          timerId = null;
+        }
+        for (const osc of oscNodes) {
+          try {
+            osc.stop();
+            osc.disconnect();
+          } catch {
+            // ignore
+          }
+        }
+        for (const g of gainNodes) {
+          try {
+            g.disconnect();
+          } catch {
+            // ignore
+          }
+        }
+        endMeter();
+        resolve();
+      };
+
+      activeChimeCleanups.add(cleanupChime);
+      timerId = setTimeout(() => {
+        if (finished) return;
+        finished = true;
+        activeChimeCleanups.delete(cleanupChime);
+        endMeter();
         resolve();
       }, 2100);
     } catch (err) {
@@ -450,6 +1043,94 @@ export function speakStationAnnouncement(
   });
 }
 
+const MAX_PREFETCHED_BLOBS = 10;
+const prefetchedBlobCache = new Map<string, string>();
+const prefetchedBlobInflight = new Map<string, Promise<string | null>>();
+
+/**
+ * Pre-fetches a stream audio URL into browser memory (Blob URL) in the background
+ * so playback starts instantaneously with zero network or Range-request delay.
+ */
+export function warmAudioUrl(audioUrl?: string | null): Promise<string | null> {
+  if (typeof window === 'undefined' || !audioUrl || typeof audioUrl !== 'string') {
+    return Promise.resolve(null);
+  }
+  const trimmed = audioUrl.trim();
+  if (!trimmed || trimmed.startsWith('data:') || trimmed.startsWith('blob:')) {
+    return Promise.resolve(trimmed || null);
+  }
+
+  const existing = prefetchedBlobCache.get(trimmed);
+  if (existing) {
+    // Refresh LRU order
+    prefetchedBlobCache.delete(trimmed);
+    prefetchedBlobCache.set(trimmed, existing);
+    return Promise.resolve(existing);
+  }
+
+  const inflight = prefetchedBlobInflight.get(trimmed);
+  if (inflight) {
+    return inflight;
+  }
+
+  const promise = (async () => {
+    try {
+      const res = await fetch(trimmed, { cache: 'force-cache' });
+      if (!res.ok) return null;
+      const blob = await res.blob();
+      if (!blob || blob.size === 0) return null;
+      const blobUrl = URL.createObjectURL(blob);
+
+      while (prefetchedBlobCache.size >= MAX_PREFETCHED_BLOBS) {
+        const oldestKey = prefetchedBlobCache.keys().next().value;
+        if (!oldestKey) break;
+        const oldestUrl = prefetchedBlobCache.get(oldestKey);
+        prefetchedBlobCache.delete(oldestKey);
+        if (oldestUrl) {
+          try {
+            URL.revokeObjectURL(oldestUrl);
+          } catch {
+            // ignore
+          }
+        }
+      }
+      prefetchedBlobCache.set(trimmed, blobUrl);
+      return blobUrl;
+    } catch {
+      return null;
+    } finally {
+      prefetchedBlobInflight.delete(trimmed);
+    }
+  })();
+
+  prefetchedBlobInflight.set(trimmed, promise);
+  return promise;
+}
+
+export async function resolvePlayableAudioSrc(audioUrl: string): Promise<string> {
+  const trimmed = (audioUrl || '').trim();
+  if (!trimmed || trimmed.startsWith('data:') || trimmed.startsWith('blob:')) {
+    return trimmed;
+  }
+
+  const cached = prefetchedBlobCache.get(trimmed);
+  if (cached) {
+    prefetchedBlobCache.delete(trimmed);
+    prefetchedBlobCache.set(trimmed, cached);
+    return cached;
+  }
+
+  // Always fetch complete MP3 into a local RAM Blob URL first so HTTP Range chunk streaming never glitches timing
+  const loader = prefetchedBlobInflight.get(trimmed) || warmAudioUrl(trimmed);
+  const resolved = await Promise.race<string | null>([
+    loader,
+    new Promise<null>((r) => setTimeout(() => r(null), 8000)),
+  ]);
+  if (resolved) return resolved;
+
+  return trimmed;
+}
+
 /**
  * Plays a custom recorded or uploaded audio track (MP3/data URL).
  * Returns true if successfully played, false if playback failed.
@@ -460,59 +1141,101 @@ export async function playCustomAudio(audioUrl: string, volume = 0.8): Promise<b
   }
 
   stopCurrentAlertAudio();
+  const myPlayToken = ++activePlayToken;
   unlockAudio();
+
+  const playableSrc = await resolvePlayableAudioSrc(audioUrl.trim());
+  if (myPlayToken !== activePlayToken) {
+    return false;
+  }
+
+  if (meterSubscribers.size > 0) {
+    await ensureAudioContextReady();
+    if (myPlayToken !== activePlayToken) {
+      return false;
+    }
+  }
 
   // Try HTMLAudioElement first
   const result = await new Promise<boolean>((resolve) => {
+    let fallbackStarted = false;
+    let settled = false;
+    const finish = (success: boolean) => {
+      if (!settled) {
+        settled = true;
+        resolve(success);
+      }
+    };
+
+    const runWebAudioFallback = async () => {
+      if (fallbackStarted || settled || myPlayToken !== activePlayToken) {
+        finish(false);
+        return;
+      }
+      fallbackStarted = true;
+      const webAudioSuccess = await playCustomAudioViaWebAudio(playableSrc, volume, myPlayToken);
+      finish(webAudioSuccess);
+    };
+
     try {
       const audio = new Audio();
       audio.preload = 'auto';
-      audio.volume = Math.max(0, Math.min(1, volume));
+      const displayLabel = audioUrl.startsWith('data:')
+        ? 'Audio MP3 Terunggah'
+        : decodeURIComponent(audioUrl.split('/').pop()?.split('?')[0] || 'Audio MP3');
+      const detachMeter = connectAudioElementToMeter(audio, volume, displayLabel, playableSrc);
+      activeAudioMeterCleanup = detachMeter;
       activeAudioElement = audio;
-
-      let settled = false;
-      const finish = (success: boolean) => {
-        if (!settled) {
-          settled = true;
-          resolve(success);
-        }
-      };
 
       audio.onended = () => {
         if (activeAudioElement === audio) {
           activeAudioElement = null;
         }
+        detachMeter();
+        if (activeAudioMeterCleanup === detachMeter) activeAudioMeterCleanup = null;
         releaseAudioElement(audio);
         finish(true);
       };
 
-      audio.onerror = async (e) => {
+      audio.onerror = (e) => {
+        if (fallbackStarted || myPlayToken !== activePlayToken) {
+          finish(false);
+          return;
+        }
         console.warn('Audio element error, trying Web Audio API decoding fallback:', e);
         if (activeAudioElement === audio) {
           activeAudioElement = null;
         }
+        detachMeter();
+        if (activeAudioMeterCleanup === detachMeter) activeAudioMeterCleanup = null;
         releaseAudioElement(audio);
-        const webAudioSuccess = await playCustomAudioViaWebAudio(audioUrl, volume);
-        finish(webAudioSuccess);
+        void runWebAudioFallback();
       };
 
-      audio.src = audioUrl;
+      audio.src = playableSrc;
+      audio.playbackRate = 1;
+      audio.defaultPlaybackRate = 1;
 
       const playPromise = audio.play();
       if (playPromise !== undefined) {
-        playPromise.catch(async (err) => {
+        playPromise.catch((err) => {
+          if (fallbackStarted || myPlayToken !== activePlayToken) {
+            finish(false);
+            return;
+          }
           console.warn('Audio play() rejected, trying Web Audio fallback:', err);
           if (activeAudioElement === audio) {
             activeAudioElement = null;
           }
+          detachMeter();
+          if (activeAudioMeterCleanup === detachMeter) activeAudioMeterCleanup = null;
           releaseAudioElement(audio);
-          const webAudioSuccess = await playCustomAudioViaWebAudio(audioUrl, volume);
-          finish(webAudioSuccess);
+          void runWebAudioFallback();
         });
       }
     } catch (err) {
       console.warn('Exception creating Audio element, trying Web Audio:', err);
-      playCustomAudioViaWebAudio(audioUrl, volume).then(resolve);
+      void runWebAudioFallback();
     }
   });
 
@@ -522,30 +1245,81 @@ export async function playCustomAudio(audioUrl: string, volume = 0.8): Promise<b
 /**
  * Decodes and plays audio via AudioContext buffer source.
  */
-async function playCustomAudioViaWebAudio(audioUrl: string, volume = 0.8): Promise<boolean> {
+async function playCustomAudioViaWebAudio(
+  audioUrl: string,
+  volume = 0.8,
+  expectedToken?: number
+): Promise<boolean> {
   try {
+    if (expectedToken !== undefined && expectedToken !== activePlayToken) {
+      return false;
+    }
+
     const ctx = getAudioContext();
-    if (ctx.state === 'suspended') {
+    if (ctx.state === 'suspended' || (ctx.state as string) === 'interrupted') {
       await ctx.resume();
+    }
+    if (expectedToken !== undefined && expectedToken !== activePlayToken) {
+      return false;
     }
 
     const response = await fetch(audioUrl);
     const arrayBuffer = await response.arrayBuffer();
+    if (expectedToken !== undefined && expectedToken !== activePlayToken) {
+      return false;
+    }
+
     const audioBuffer = await decodeAudioDataCrossBrowser(ctx, arrayBuffer);
+    if (expectedToken !== undefined && expectedToken !== activePlayToken) {
+      return false;
+    }
 
     return new Promise<boolean>((resolve) => {
       try {
+        if (activeBufferSource) {
+          try {
+            activeBufferSource.stop();
+            activeBufferSource.disconnect();
+            activeBufferSource.buffer = null;
+          } catch {
+            // ignore
+          }
+          activeBufferSource = null;
+        }
+
         const source = ctx.createBufferSource();
         const gainNode = ctx.createGain();
+        const safeVol = Math.max(0, Math.min(1, volume));
 
-        gainNode.gain.setValueAtTime(Math.max(0, Math.min(1, volume)), ctx.currentTime);
+        gainNode.gain.setValueAtTime(safeVol, ctx.currentTime);
+        const duckCfg = tailDuckingConfig;
+        if (
+          duckCfg.enabled &&
+          duckCfg.tailPercent < 100 &&
+          Number.isFinite(audioBuffer.duration) &&
+          audioBuffer.duration >= Math.max(8, duckCfg.tailSeconds + 3)
+        ) {
+          const duckOffset = Math.max(0.5, audioBuffer.duration - duckCfg.tailSeconds);
+          const duckAt = ctx.currentTime + duckOffset;
+          const duckTarget = Math.max(0, Math.min(1, safeVol * (duckCfg.tailPercent / 100)));
+          gainNode.gain.setValueAtTime(safeVol, Math.max(ctx.currentTime, duckAt - 0.01));
+          gainNode.gain.linearRampToValueAtTime(duckTarget, duckAt + 0.07);
+        }
+
         source.buffer = audioBuffer;
+        source.playbackRate.setValueAtTime(1, ctx.currentTime);
         source.connect(gainNode);
         gainNode.connect(ctx.destination);
+        gainNode.connect(getMeterAnalyserNode(ctx));
 
         activeBufferSource = source;
+        const endMeter = beginMeterSession(
+          'mp3_webaudio',
+          decodeURIComponent(audioUrl.split('/').pop()?.split('?')[0] || 'Audio MP3')
+        );
 
         source.onended = () => {
+          endMeter();
           if (activeBufferSource === source) {
             activeBufferSource = null;
           }
@@ -579,6 +1353,10 @@ export async function triggerGateOpeningSoonAlert(
 ): Promise<void> {
   const sessionId = ++globalAlertSession;
   stopCurrentAlertAudio();
+
+  // Preload MP3 in parallel while opening station chime plays (2.1s)
+  void warmAudioUrl(customAudioUrl);
+  void warmAudioUrl(customAudioEnUrl);
 
   await playStationChime(volume);
   if (sessionId !== globalAlertSession) return;
@@ -625,6 +1403,10 @@ export async function triggerGateOpenedAlert(
   const sessionId = ++globalAlertSession;
   stopCurrentAlertAudio();
 
+  // Preload MP3 in parallel while opening station chime plays (2.1s)
+  void warmAudioUrl(customAudioUrl);
+  void warmAudioUrl(customAudioEnUrl);
+
   await playStationChime(volume);
   if (sessionId !== globalAlertSession) return;
 
@@ -670,6 +1452,10 @@ export async function triggerApproachingDeadlineAlert(
 ): Promise<void> {
   const sessionId = ++globalAlertSession;
   stopCurrentAlertAudio();
+
+  // Preload MP3 in parallel while opening station chime plays (2.1s)
+  void warmAudioUrl(customAudioUrl);
+  void warmAudioUrl(customAudioEnUrl);
 
   await playStationChime(volume);
   if (sessionId !== globalAlertSession) return;
@@ -721,6 +1507,10 @@ export async function triggerCustomMp3Alert(
 
   const sessionId = ++globalAlertSession;
   stopCurrentAlertAudio();
+
+  // Preload MP3 in parallel while opening station chime plays (2.1s)
+  void warmAudioUrl(customAudioUrl);
+  void warmAudioUrl(customAudioEnUrl);
 
   await playStationChime(volume);
   if (sessionId !== globalAlertSession) return false;
@@ -945,29 +1735,6 @@ export async function triggerManualScheduleAnnouncement(
   const isCancelled = () => thisToken !== currentManualCancelToken;
 
   try {
-    // ----------------------------------------------------
-    // TAHAP 1: BELL CHIME STASIUN PEMBUKA
-    // ----------------------------------------------------
-    onPhaseChange?.('chime_start');
-    await playStationChime(volume);
-
-    if (isCancelled()) {
-      onPhaseChange?.('idle');
-      return false;
-    }
-
-    // Jeda alami setelah bell sebelum suara diumumkan (400ms)
-    await new Promise((r) => setTimeout(r, 400));
-    if (isCancelled()) {
-      onPhaseChange?.('idle');
-      return false;
-    }
-
-    // ----------------------------------------------------
-    // TAHAP 2: PENGUMUMAN BAHASA INDONESIA (MP3 ATAU SUARA STASIUN RESMI)
-    // ----------------------------------------------------
-    onPhaseChange?.('announcing');
-
     let slotName: string = announcementType;
     if (announcementType === 'gate_soon' || announcementType === 'slot_pre_open') {
       slotName = 'pre_open';
@@ -992,6 +1759,33 @@ export async function triggerManualScheduleAnnouncement(
         : options?.preferUploadedAudio !== false
         ? getScheduleAudioUrl(schedule, slotName, 'en')
         : undefined;
+
+    // Preload MP3 in parallel during opening bell chime + 400ms gap (~2.5s)
+    void warmAudioUrl(audioUrlId);
+    void warmAudioUrl(audioUrlEn);
+
+    // ----------------------------------------------------
+    // TAHAP 1: BELL CHIME STASIUN PEMBUKA
+    // ----------------------------------------------------
+    onPhaseChange?.('chime_start');
+    await playStationChime(volume);
+
+    if (isCancelled()) {
+      onPhaseChange?.('idle');
+      return false;
+    }
+
+    // Jeda alami setelah bell sebelum suara diumumkan (400ms)
+    await new Promise((r) => setTimeout(r, 400));
+    if (isCancelled()) {
+      onPhaseChange?.('idle');
+      return false;
+    }
+
+    // ----------------------------------------------------
+    // TAHAP 2: PENGUMUMAN BAHASA INDONESIA (MP3 ATAU SUARA STASIUN RESMI)
+    // ----------------------------------------------------
+    onPhaseChange?.('announcing');
 
     let playedAudioSuccessfully = false;
 
