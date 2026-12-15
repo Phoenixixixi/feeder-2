@@ -35,21 +35,30 @@ import {
   clearAllAudiosFromAllSchedules,
   subscribeAppSettings,
   updateAppSetting,
+  ensureAppSettingsLoaded,
+  hasLoadedAppSettingsFromDb,
   AppSettings,
+  SoundConfigAccount,
 } from '../services/scheduleService';
 import { AudioUploadModal, AudioEventSlot } from './AudioUploadModal';
 import { UniversalAudioModal } from './UniversalAudioModal';
 import { ScheduleFormModal } from './ScheduleFormModal';
 import { DelayModal } from './DelayModal';
 import { AdminAudioDecibelMonitor } from './AdminAudioDecibelMonitor';
+import { AdminSegmentDuckingPanel } from './AdminSegmentDuckingPanel';
+import { AdminSoundAccountsPanel } from './AdminSoundAccountsPanel';
 import {
+  AudioSegmentDuckingRule,
   connectAudioElementToMeter,
   ensureAudioContextReady,
+  extractAudioKeyFromUrl,
   resolvePlayableAudioSrc,
   triggerManualScheduleAnnouncement,
   cancelManualAnnouncement,
   getScheduleAudioUrl,
   setTailDuckingConfig,
+  setChimeVolumePercent,
+  setSegmentDuckingRules,
   playStationChime,
   playStationClosingChime,
   stopCurrentAlertAudio,
@@ -62,6 +71,12 @@ import {
   getCustomAlertTriggerTime,
   minutesToTimeStr,
 } from '../utils/scheduleRules';
+import {
+  triggerBroadcastPlayback,
+  stopBroadcastPlayback,
+  BroadcastCommand,
+  BroadcastPresenceSummary,
+} from '../services/broadcastService';
 
 export interface SchedulePlaybackOption {
   key: string;
@@ -250,6 +265,10 @@ interface AdminScheduleDashboardProps {
   onToggleGateAnimation?: (enabled: boolean) => void;
   activeSection?: 'schedules' | 'audio';
   onChangeSection?: (section: 'schedules' | 'audio') => void;
+  onSoundAccountChanged?: (account: SoundConfigAccount) => void;
+  broadcastPresence?: BroadcastPresenceSummary;
+  isBroadcastConnected?: boolean;
+  activeBroadcastCommand?: BroadcastCommand | null;
 }
 
 export const AdminScheduleDashboard: React.FC<AdminScheduleDashboardProps> = ({
@@ -260,6 +279,10 @@ export const AdminScheduleDashboard: React.FC<AdminScheduleDashboardProps> = ({
   onToggleGateAnimation,
   activeSection = 'schedules',
   onChangeSection,
+  onSoundAccountChanged,
+  broadcastPresence,
+  isBroadcastConnected = false,
+  activeBroadcastCommand = null,
 }) => {
   const [internalSchedules, setInternalSchedules] = useState<FeederSchedule[]>(schedules);
   const [searchQuery, setSearchQuery] = useState('');
@@ -272,10 +295,14 @@ export const AdminScheduleDashboard: React.FC<AdminScheduleDashboardProps> = ({
   const [playingAudioId, setPlayingAudioId] = useState<string | null>(null);
   const [audioElement, setAudioElement] = useState<HTMLAudioElement | null>(null);
   const audioMeterDetachRef = useRef<(() => void) | null>(null);
-  const [testVolume, setTestVolume] = useState<number>(0.8);
+  const [testVolume, setTestVolume] = useState<number>(0.35);
+  const [chimeVolumePercent, setChimeVolumePercentState] = useState<number>(20);
   const [tailDuckingEnabled, setTailDuckingEnabled] = useState<boolean>(true);
   const [tailDuckingPercent, setTailDuckingPercent] = useState<number>(10);
   const [tailDuckingSeconds, setTailDuckingSeconds] = useState<number>(6);
+  const [segmentDuckingRules, setSegmentDuckingRulesState] = useState<AudioSegmentDuckingRule[]>([]);
+  const [segmentPanelPlaying, setSegmentPanelPlaying] = useState<boolean>(false);
+  const [monitorPlaying, setMonitorPlaying] = useState<boolean>(false);
   const [volumeSaveStatus, setVolumeSaveStatus] = useState<'idle' | 'saving' | 'saved'>('idle');
   const volumeSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isLocalVolumeDirtyRef = useRef<boolean>(false);
@@ -284,6 +311,18 @@ export const AdminScheduleDashboard: React.FC<AdminScheduleDashboardProps> = ({
   const [isUniversalModalOpen, setIsUniversalModalOpen] = useState(false);
   const [universalPlaying, setUniversalPlaying] = useState(false);
   const [testingBell, setTestingBell] = useState<'open' | 'close' | null>(null);
+
+  // State untuk Siaran Langsung ke Seluruh Perangkat (Broadcast Multi-Perangkat)
+  const [broadcastMode, setBroadcastMode] = useState<'schedule' | 'universal'>('schedule');
+  const [broadcastScheduleId, setBroadcastScheduleId] = useState<string>('');
+  const [broadcastSlotKey, setBroadcastSlotKey] = useState<string>('slot_gate_open');
+  const [broadcastIncludeChime, setBroadcastIncludeChime] = useState<boolean>(true);
+  const [isSendingBroadcast, setIsSendingBroadcast] = useState<boolean>(false);
+  const [isStoppingBroadcast, setIsStoppingBroadcast] = useState<boolean>(false);
+  const [broadcastFeedback, setBroadcastFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
 
   const releasePreviewAudio = (aud: HTMLAudioElement | null) => {
     if (audioMeterDetachRef.current) {
@@ -306,6 +345,12 @@ export const AdminScheduleDashboard: React.FC<AdminScheduleDashboardProps> = ({
         if (typeof settings.masterVolume === 'number' && Number.isFinite(settings.masterVolume)) {
           setTestVolume(Math.max(0.1, Math.min(1, settings.masterVolume)));
         }
+        const nextChimePercent =
+          typeof settings.chimeVolumePercent === 'number' && Number.isFinite(settings.chimeVolumePercent)
+            ? Math.max(5, Math.min(100, Math.round(settings.chimeVolumePercent)))
+            : 20;
+        setChimeVolumePercentState(nextChimePercent);
+        setChimeVolumePercent(nextChimePercent);
         const nextEnabled = settings.tailDuckingEnabled !== false;
         const nextPercent =
           typeof settings.tailDuckingPercent === 'number' && Number.isFinite(settings.tailDuckingPercent)
@@ -323,6 +368,11 @@ export const AdminScheduleDashboard: React.FC<AdminScheduleDashboardProps> = ({
           tailPercent: nextPercent,
           tailSeconds: nextSeconds,
         });
+        const nextSegmentRules = Array.isArray(settings.segmentDuckingRules)
+          ? settings.segmentDuckingRules
+          : [];
+        setSegmentDuckingRulesState(nextSegmentRules);
+        setSegmentDuckingRules(nextSegmentRules);
       }
     });
     return () => {
@@ -365,6 +415,13 @@ export const AdminScheduleDashboard: React.FC<AdminScheduleDashboardProps> = ({
     persistAudioSettings({ masterVolume: clamped }, immediate);
   };
 
+  const handleChimeVolumeChange = (percent: number, immediate = false) => {
+    const clamped = Math.max(5, Math.min(100, Math.round(percent)));
+    setChimeVolumePercentState(clamped);
+    setChimeVolumePercent(clamped);
+    persistAudioSettings({ chimeVolumePercent: clamped }, immediate);
+  };
+
   const handleToggleTailDucking = (enabled: boolean) => {
     setTailDuckingEnabled(enabled);
     setTailDuckingConfig({ enabled });
@@ -383,6 +440,57 @@ export const AdminScheduleDashboard: React.FC<AdminScheduleDashboardProps> = ({
     setTailDuckingSeconds(clamped);
     setTailDuckingConfig({ tailSeconds: clamped });
     persistAudioSettings({ tailDuckingSeconds: clamped }, immediate);
+  };
+
+  const handleSaveSegmentDuckingRules = async (nextRules: AudioSegmentDuckingRule[]) => {
+    setSegmentDuckingRulesState(nextRules);
+    setSegmentDuckingRules(nextRules);
+    await updateAppSetting({ segmentDuckingRules: nextRules });
+  };
+
+  // Pastikan volume, chime, redaman akhiran, dan segmen redaman sudah tersinkron dari MongoDB sebelum audio diputar di laptop baru
+  const resolveSyncedVolume = async (): Promise<number> => {
+    if (hasLoadedAppSettingsFromDb() || isLocalVolumeDirtyRef.current) {
+      return testVolume;
+    }
+    const synced = await ensureAppSettingsLoaded();
+    const syncedVol =
+      typeof synced.masterVolume === 'number' && Number.isFinite(synced.masterVolume)
+        ? Math.max(0.1, Math.min(1, synced.masterVolume))
+        : testVolume;
+    const syncedChime =
+      typeof synced.chimeVolumePercent === 'number' && Number.isFinite(synced.chimeVolumePercent)
+        ? Math.max(5, Math.min(100, Math.round(synced.chimeVolumePercent)))
+        : chimeVolumePercent;
+    const syncedDuckEnabled = synced.tailDuckingEnabled !== false;
+    const syncedDuckPercent =
+      typeof synced.tailDuckingPercent === 'number' && Number.isFinite(synced.tailDuckingPercent)
+        ? synced.tailDuckingPercent
+        : tailDuckingPercent;
+    const syncedDuckSeconds =
+      typeof synced.tailDuckingSeconds === 'number' && Number.isFinite(synced.tailDuckingSeconds)
+        ? synced.tailDuckingSeconds
+        : tailDuckingSeconds;
+    const syncedSegmentRules = Array.isArray(synced.segmentDuckingRules)
+      ? synced.segmentDuckingRules
+      : [];
+
+    if (!isLocalVolumeDirtyRef.current) {
+      setTestVolume(syncedVol);
+      setChimeVolumePercentState(syncedChime);
+      setTailDuckingEnabled(syncedDuckEnabled);
+      setTailDuckingPercent(syncedDuckPercent);
+      setTailDuckingSeconds(syncedDuckSeconds);
+      setSegmentDuckingRulesState(syncedSegmentRules);
+    }
+    setChimeVolumePercent(syncedChime);
+    setTailDuckingConfig({
+      enabled: syncedDuckEnabled,
+      tailPercent: syncedDuckPercent,
+      tailSeconds: syncedDuckSeconds,
+    });
+    setSegmentDuckingRules(syncedSegmentRules);
+    return isLocalVolumeDirtyRef.current ? testVolume : syncedVol;
   };
 
   // State untuk Pemutaran Pengumuman Manual (+ Bell Pembuka & Penutup)
@@ -523,16 +631,20 @@ export const AdminScheduleDashboard: React.FC<AdminScheduleDashboardProps> = ({
       setUniversalPlaying(false);
     }
 
-    const playableSrc = await resolvePlayableAudioSrc(audioUrlToPlay);
+    const [playableSrc, effectiveVol] = await Promise.all([
+      resolvePlayableAudioSrc(audioUrlToPlay),
+      resolveSyncedVolume(),
+    ]);
     await ensureAudioContextReady();
 
     const audio = new Audio();
     audio.preload = 'auto';
     audioMeterDetachRef.current = connectAudioElementToMeter(
       audio,
-      testVolume,
+      effectiveVol,
       `Preview KA ${item.whooshTrainNo}`,
-      playableSrc
+      playableSrc,
+      extractAudioKeyFromUrl(audioUrlToPlay)
     );
     audio.onended = () => {
       releasePreviewAudio(audio);
@@ -580,6 +692,8 @@ export const AdminScheduleDashboard: React.FC<AdminScheduleDashboardProps> = ({
     setManualPlayingPhase('chime_start');
 
     try {
+      const effectiveVol = await resolveSyncedVolume();
+
       // Jika yang dipilih adalah file spesifik (berdasarkan nama file MP3)
       if (typeToPlay.startsWith('file_')) {
         const { fileOptions } = getSchedulePlaybackOptions(item);
@@ -592,7 +706,7 @@ export const AdminScheduleDashboard: React.FC<AdminScheduleDashboardProps> = ({
 
         if (targetUrl) {
           await triggerManualScheduleAnnouncement(item, {
-            volume: testVolume,
+            volume: effectiveVol,
             specificAudioUrl: targetUrl,
             specificAudioEnUrl: undefined,
             announcementType: 'custom_mp3',
@@ -611,7 +725,7 @@ export const AdminScheduleDashboard: React.FC<AdminScheduleDashboardProps> = ({
       // Opsi berdasarkan Jadwal Pemutaran (Waktu Pemicu: bilingual ID -> jeda 1.5s -> EN -> chime)
       const isPreOpenSlot = typeToPlay === 'slot_pre_open' || typeToPlay === 'gate_soon';
       await triggerManualScheduleAnnouncement(item, {
-        volume: testVolume,
+        volume: effectiveVol,
         announcementType: typeToPlay,
         preferUploadedAudio: true,
         ...(isPreOpenSlot && !item.audioPreOpenUrl && appSettings?.universalPreOpenUrl
@@ -638,6 +752,192 @@ export const AdminScheduleDashboard: React.FC<AdminScheduleDashboardProps> = ({
     cancelManualAnnouncement();
     setManualPlayingScheduleId(null);
     setManualPlayingPhase('idle');
+  };
+
+  // Default pilihan KA di panel Siaran Langsung mengarah ke KA terdekat yang belum berangkat
+  useEffect(() => {
+    if (internalSchedules.length === 0) return;
+    if (broadcastScheduleId && internalSchedules.some((s) => s.id === broadcastScheduleId)) return;
+    const now = new Date();
+    const nowMin = now.getHours() * 60 + now.getMinutes();
+    const upcoming =
+      internalSchedules.find((s) => {
+        if (s.isActive === false) return false;
+        const [h, m] = (s.departureTime || '00:00').split(':').map(Number);
+        return h * 60 + m >= nowMin;
+      }) || internalSchedules[0];
+    if (upcoming) {
+      setBroadcastScheduleId(upcoming.id);
+    }
+  }, [internalSchedules, broadcastScheduleId]);
+
+  const selectedBroadcastSchedule = useMemo(() => {
+    return (
+      internalSchedules.find((s) => s.id === broadcastScheduleId) ||
+      internalSchedules[0] ||
+      null
+    );
+  }, [internalSchedules, broadcastScheduleId]);
+
+  const selectedBroadcastOptions = useMemo(() => {
+    if (!selectedBroadcastSchedule) {
+      return { scheduleOptions: [], fileOptions: [] };
+    }
+    return getSchedulePlaybackOptions(selectedBroadcastSchedule);
+  }, [selectedBroadcastSchedule]);
+
+  // Pastikan broadcastSlotKey valid ketika KA diganti
+  useEffect(() => {
+    const allOpts = [
+      ...selectedBroadcastOptions.scheduleOptions,
+      ...selectedBroadcastOptions.fileOptions,
+    ];
+    if (allOpts.length === 0) return;
+    if (!allOpts.some((o) => o.key === broadcastSlotKey)) {
+      setBroadcastSlotKey(
+        allOpts.find((o) => o.key === 'slot_gate_open')?.key || allOpts[0].key
+      );
+    }
+  }, [selectedBroadcastOptions, broadcastSlotKey]);
+
+  const handleBroadcastScheduleAnnouncement = async (
+    item: FeederSchedule,
+    overrideType?: ManualAnnouncementType,
+    includeChime = true
+  ) => {
+    setIsSendingBroadcast(true);
+    setBroadcastFeedback(null);
+    try {
+      const typeToPlay = overrideType || selectedAnnounceType[item.id] || 'slot_pre_open';
+      const { scheduleOptions, fileOptions } = getSchedulePlaybackOptions(item);
+      const selectedOpt = [...scheduleOptions, ...fileOptions].find((o) => o.key === typeToPlay);
+
+      let audioUrlId: string | undefined;
+      let audioUrlEn: string | undefined;
+      let effectiveAnnType: string = typeToPlay;
+
+      if (typeToPlay.startsWith('file_')) {
+        const targetFile = fileOptions.find((f) => f.key === typeToPlay);
+        audioUrlId = targetFile?.audioUrl;
+        if (!audioUrlId && targetFile) {
+          const slot = typeToPlay.replace(/^file_/, '').replace(/_(id|en)$/, '');
+          audioUrlId =
+            (await getOrFetchAudioUrl(item, slot, targetFile.lang === 'en' ? 'en' : 'id')) ||
+            undefined;
+        }
+        effectiveAnnType = 'custom_mp3';
+      } else {
+        const isPreOpenSlot = typeToPlay === 'slot_pre_open' || typeToPlay === 'gate_soon';
+        let slotName = typeToPlay.replace(/^slot_/, '');
+        if (slotName === 'gate_soon') slotName = 'pre_open';
+        if (slotName === 'gate_opened') slotName = 'gate_open';
+        if (slotName === 'last_call' || slotName === 'boarding') slotName = 'closing';
+
+        audioUrlId = getScheduleAudioUrl(item, slotName, 'id');
+        audioUrlEn = getScheduleAudioUrl(item, slotName, 'en');
+
+        if (isPreOpenSlot && !audioUrlId && appSettings?.universalPreOpenUrl) {
+          audioUrlId = appSettings.universalPreOpenUrl;
+        }
+        if (isPreOpenSlot && !audioUrlEn && appSettings?.universalPreOpenEnUrl) {
+          audioUrlEn = appSettings.universalPreOpenEnUrl;
+        }
+      }
+
+      const labelText = `${item.whooshTrainNo} / KA ${item.feederTrainNo} · ${
+        selectedOpt?.label || typeToPlay
+      }`;
+
+      const result = await triggerBroadcastPlayback({
+        scheduleId: item.id,
+        whooshTrainNo: item.whooshTrainNo,
+        feederTrainNo: item.feederTrainNo,
+        departureTime: item.departureTime,
+        announcementType: effectiveAnnType,
+        audioUrlId,
+        audioUrlEn,
+        label: labelText,
+        includeChime,
+        triggeredBy: appSettings?.soundAccountName || 'Dashboard Admin',
+      });
+
+      const nowTime = new Date().toLocaleTimeString('id-ID', { hour12: false });
+      const totalDev = result.summary?.total ?? result.deliveredClients;
+      setBroadcastFeedback({
+        type: 'success',
+        text: `Siaran terkirim ke ${totalDev} perangkat terbuka (${labelText}) · ${nowTime} WIB`,
+      });
+    } catch (err: any) {
+      setBroadcastFeedback({
+        type: 'error',
+        text: err?.message || 'Gagal memicu siaran ke seluruh perangkat.',
+      });
+    } finally {
+      setIsSendingBroadcast(false);
+    }
+  };
+
+  const handleBroadcastUniversal = async (includeChime = true) => {
+    if (!appSettings?.universalPreOpenUrl && !appSettings?.universalPreOpenEnUrl) {
+      setBroadcastFeedback({
+        type: 'error',
+        text: 'Audio Universal belum terpasang. Unggah terlebih dahulu di menu Audio & Mixer TOA.',
+      });
+      return;
+    }
+
+    setIsSendingBroadcast(true);
+    setBroadcastFeedback(null);
+    try {
+      const labelText = `Audio Universal (${
+        appSettings.universalPreOpenFileName || '2 Menit Sebelum Gate Buka'
+      })`;
+      const result = await triggerBroadcastPlayback({
+        announcementType: 'slot_pre_open',
+        audioUrlId: appSettings.universalPreOpenUrl || undefined,
+        audioUrlEn: appSettings.universalPreOpenEnUrl || undefined,
+        label: labelText,
+        includeChime,
+        triggeredBy: appSettings?.soundAccountName || 'Dashboard Admin',
+      });
+
+      const nowTime = new Date().toLocaleTimeString('id-ID', { hour12: false });
+      const totalDev = result.summary?.total ?? result.deliveredClients;
+      setBroadcastFeedback({
+        type: 'success',
+        text: `Siaran universal terkirim ke ${totalDev} perangkat terbuka · ${nowTime} WIB`,
+      });
+    } catch (err: any) {
+      setBroadcastFeedback({
+        type: 'error',
+        text: err?.message || 'Gagal memicu siaran universal ke seluruh perangkat.',
+      });
+    } finally {
+      setIsSendingBroadcast(false);
+    }
+  };
+
+  const handleStopAllBroadcast = async () => {
+    setIsStoppingBroadcast(true);
+    handleStopManualAnnouncement();
+    try {
+      const result = await stopBroadcastPlayback(
+        appSettings?.soundAccountName || 'Dashboard Admin'
+      );
+      const nowTime = new Date().toLocaleTimeString('id-ID', { hour12: false });
+      const totalDev = result.summary?.total ?? result.deliveredClients;
+      setBroadcastFeedback({
+        type: 'success',
+        text: `Perintah hentikan audio terkirim ke ${totalDev} perangkat terbuka · ${nowTime} WIB`,
+      });
+    } catch (err: any) {
+      setBroadcastFeedback({
+        type: 'error',
+        text: err?.message || 'Gagal menghentikan audio di seluruh perangkat.',
+      });
+    } finally {
+      setIsStoppingBroadcast(false);
+    }
   };
 
   // Jadwal yang sedang aktif disiarkan manual
@@ -839,6 +1139,191 @@ export const AdminScheduleDashboard: React.FC<AdminScheduleDashboardProps> = ({
                 <span>Buka Audio &amp; Mixer TOA</span>
                 <ChevronRight className="w-3.5 h-3.5" />
               </button>
+            )}
+          </div>
+
+          {/* Panel Siaran Langsung ke Seluruh Perangkat yang Terbuka */}
+          <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-2xs space-y-3.5">
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-2 pb-3 border-b border-slate-100">
+              <div>
+                <h2 className="text-sm font-bold text-slate-900">
+                  Siaran Langsung ke Seluruh Perangkat
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Memicu pemutaran audio serentak di semua layar TV PIDS dan perangkat yang sedang terbuka, mengikuti profil volume masing-masing perangkat.
+                </p>
+              </div>
+              <div className="flex items-center gap-2 text-xs text-slate-600 font-mono-tabular whitespace-nowrap shrink-0">
+                <span className={isBroadcastConnected ? 'text-emerald-700 font-semibold' : 'text-amber-700 font-semibold'}>
+                  {isBroadcastConnected ? 'Tersambung' : 'Menyambungkan...'}
+                </span>
+                <span className="text-slate-300" aria-hidden="true">·</span>
+                <span>
+                  <strong className="text-slate-900">{broadcastPresence?.pidsCount ?? 0}</strong> Layar TV PIDS
+                </span>
+                <span className="text-slate-300" aria-hidden="true">·</span>
+                <span>
+                  <strong className="text-slate-900">{broadcastPresence?.adminCount ?? 0}</strong> Admin
+                </span>
+              </div>
+            </div>
+
+            <div className="flex flex-col xl:flex-row xl:items-center gap-2.5">
+              {/* Segmented Mode Toggle */}
+              <div className="inline-flex rounded-lg bg-slate-100 p-1 border border-slate-200 self-start shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setBroadcastMode('schedule')}
+                  className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                    broadcastMode === 'schedule'
+                      ? 'bg-white text-slate-900 shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Pengumuman Jadwal
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setBroadcastMode('universal')}
+                  className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                    broadcastMode === 'universal'
+                      ? 'bg-white text-slate-900 shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Audio Universal
+                </button>
+              </div>
+
+              {/* Target Selectors */}
+              {broadcastMode === 'schedule' ? (
+                <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 flex-1 min-w-0">
+                  <select
+                    value={selectedBroadcastSchedule?.id || ''}
+                    onChange={(e) => setBroadcastScheduleId(e.target.value)}
+                    className="bg-slate-50 border border-slate-300 hover:border-blue-500 text-slate-900 text-xs rounded-lg px-3 py-2 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:bg-white cursor-pointer sm:w-56 font-mono-tabular"
+                    aria-label="Pilih jadwal KA untuk disiarkan"
+                  >
+                    {internalSchedules.map((sc) => (
+                      <option key={sc.id} value={sc.id}>
+                        {sc.departureTime} · {sc.whooshTrainNo} / KA {sc.feederTrainNo}
+                      </option>
+                    ))}
+                  </select>
+
+                  <select
+                    value={broadcastSlotKey}
+                    onChange={(e) => setBroadcastSlotKey(e.target.value)}
+                    className="bg-slate-50 border border-slate-300 hover:border-blue-500 text-slate-900 text-xs rounded-lg px-3 py-2 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:bg-white cursor-pointer flex-1 min-w-0 font-mono"
+                    aria-label="Pilih audio pengumuman untuk disiarkan"
+                  >
+                    <optgroup label="Berdasarkan Jadwal Pemutaran">
+                      {selectedBroadcastOptions.scheduleOptions.map((opt) => (
+                        <option key={opt.key} value={opt.key}>
+                          {opt.label} ({opt.sublabel})
+                        </option>
+                      ))}
+                    </optgroup>
+                    {selectedBroadcastOptions.fileOptions.length > 0 && (
+                      <optgroup label="Berdasarkan File MP3">
+                        {selectedBroadcastOptions.fileOptions.map((opt) => (
+                          <option key={opt.key} value={opt.key}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                  </select>
+                </div>
+              ) : (
+                <div className="flex-1 min-w-0 text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 truncate">
+                  {appSettings?.universalPreOpenFileName ? (
+                    <>
+                      File aktif:{' '}
+                      <strong className="text-slate-900 font-mono">
+                        {appSettings.universalPreOpenFileName}
+                      </strong>
+                    </>
+                  ) : (
+                    'Belum ada file Audio Universal yang terpasang.'
+                  )}
+                </div>
+              )}
+
+              {/* Chime Checkbox & Action Buttons */}
+              <div className="flex items-center gap-2 flex-wrap shrink-0">
+                <label className="inline-flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer select-none px-2 py-1.5">
+                  <input
+                    type="checkbox"
+                    checked={broadcastIncludeChime}
+                    onChange={(e) => setBroadcastIncludeChime(e.target.checked)}
+                    className="rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+                  />
+                  <span>Bell Stasiun</span>
+                </label>
+
+                <button
+                  type="button"
+                  disabled={
+                    isSendingBroadcast ||
+                    (broadcastMode === 'schedule' && !selectedBroadcastSchedule) ||
+                    (broadcastMode === 'universal' && !appSettings?.universalPreOpenUrl)
+                  }
+                  onClick={() => {
+                    if (broadcastMode === 'universal') {
+                      void handleBroadcastUniversal(broadcastIncludeChime);
+                    } else if (selectedBroadcastSchedule) {
+                      void handleBroadcastScheduleAnnouncement(
+                        selectedBroadcastSchedule,
+                        broadcastSlotKey as ManualAnnouncementType,
+                        broadcastIncludeChime
+                      );
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-bold bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white shadow-2xs transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <Megaphone className="w-3.5 h-3.5" />
+                  <span>
+                    {isSendingBroadcast ? 'Mengirim...' : 'Putar di Semua Perangkat'}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={isStoppingBroadcast}
+                  onClick={() => void handleStopAllBroadcast()}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-white hover:bg-rose-50 text-rose-700 border border-rose-200 transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
+                  title="Hentikan pemutaran audio di seluruh perangkat yang sedang terbuka"
+                >
+                  <VolumeX className="w-3.5 h-3.5" />
+                  <span>{isStoppingBroadcast ? 'Menghentikan...' : 'Stop Semua'}</span>
+                </button>
+              </div>
+            </div>
+
+            {(broadcastFeedback || activeBroadcastCommand) && (
+              <div
+                className={`text-xs px-3 py-2 rounded-lg border flex items-center justify-between gap-2 ${
+                  broadcastFeedback?.type === 'error'
+                    ? 'bg-rose-50 border-rose-200 text-rose-700'
+                    : 'bg-slate-50 border-slate-200 text-slate-700'
+                }`}
+              >
+                <span className="truncate">
+                  {broadcastFeedback
+                    ? broadcastFeedback.text
+                    : `Sedang menyiarkan ke semua perangkat: ${activeBroadcastCommand?.label || 'Audio PIDS'}`}
+                </span>
+                {broadcastFeedback && (
+                  <button
+                    type="button"
+                    onClick={() => setBroadcastFeedback(null)}
+                    className="text-slate-400 hover:text-slate-700 text-xs font-semibold cursor-pointer shrink-0"
+                  >
+                    Tutup
+                  </button>
+                )}
+              </div>
             )}
           </div>
 
@@ -1237,32 +1722,64 @@ export const AdminScheduleDashboard: React.FC<AdminScheduleDashboardProps> = ({
 
                       {/* Tombol Aksi Siaran & Preview */}
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-0.5">
-                        <button
-                          type="button"
-                          onClick={() => handlePlayManualAnnouncement(item)}
-                          className={`w-full py-2.5 px-3 rounded-xl text-xs font-bold transition-all shadow-2xs flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap ${
-                            isManualPlayingThis
-                              ? 'bg-rose-600 text-white border border-rose-600'
-                              : 'bg-emerald-600 hover:bg-emerald-700 text-white'
-                          }`}
-                        >
-                          {isManualPlayingThis ? (
-                            <>
-                              <VolumeX className="w-4 h-4" />
-                              <span>
-                                {manualPlayingPhase === 'chime_start' && 'Bell Pembuka...'}
-                                {manualPlayingPhase === 'announcing' && 'Siaran Suara...'}
-                                {manualPlayingPhase === 'chime_end' && 'Bell Penutup...'}
-                                {manualPlayingPhase === 'idle' && 'Stop Siaran'}
-                              </span>
-                            </>
-                          ) : (
-                            <>
-                              <Bell className="w-4 h-4" />
-                              <span>Putar Audio (+Bell)</span>
-                            </>
-                          )}
-                        </button>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => handlePlayManualAnnouncement(item)}
+                            className={`flex-1 py-2.5 px-3 rounded-xl text-xs font-bold transition-all shadow-2xs flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap ${
+                              isManualPlayingThis
+                                ? 'bg-rose-600 text-white border border-rose-600'
+                                : 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                            }`}
+                          >
+                            {isManualPlayingThis ? (
+                              <>
+                                <VolumeX className="w-4 h-4" />
+                                <span>
+                                  {manualPlayingPhase === 'chime_start' && 'Bell Buka...'}
+                                  {manualPlayingPhase === 'announcing' && 'Siaran...'}
+                                  {manualPlayingPhase === 'chime_end' && 'Bell Tutup...'}
+                                  {manualPlayingPhase === 'idle' && 'Stop'}
+                                </span>
+                              </>
+                            ) : (
+                              <>
+                                <Bell className="w-4 h-4" />
+                                <span>Putar Lokal</span>
+                              </>
+                            )}
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={isSendingBroadcast}
+                            onClick={() => {
+                              if (activeBroadcastCommand?.scheduleId === item.id) {
+                                void handleStopAllBroadcast();
+                              } else {
+                                void handleBroadcastScheduleAnnouncement(item, currentSelectedKey, true);
+                              }
+                            }}
+                            className={`flex-1 py-2.5 px-3 rounded-xl text-xs font-bold transition-all shadow-2xs flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap disabled:opacity-50 ${
+                              activeBroadcastCommand?.scheduleId === item.id
+                                ? 'bg-rose-600 hover:bg-rose-700 text-white'
+                                : 'bg-blue-600 hover:bg-blue-700 text-white'
+                            }`}
+                            title="Putar pengumuman ini serentak di seluruh perangkat yang terbuka"
+                          >
+                            {activeBroadcastCommand?.scheduleId === item.id ? (
+                              <>
+                                <VolumeX className="w-4 h-4" />
+                                <span>Stop Semua</span>
+                              </>
+                            ) : (
+                              <>
+                                <Megaphone className="w-4 h-4" />
+                                <span>Semua Perangkat</span>
+                              </>
+                            )}
+                          </button>
+                        </div>
 
                         <div className="flex items-center gap-2">
                           {totalAudioCount > 0 && (
@@ -1661,6 +2178,40 @@ export const AdminScheduleDashboard: React.FC<AdminScheduleDashboardProps> = ({
                                   )}
                                 </button>
 
+                                <button
+                                  type="button"
+                                  disabled={isSendingBroadcast}
+                                  onClick={() => {
+                                    if (activeBroadcastCommand?.scheduleId === item.id) {
+                                      void handleStopAllBroadcast();
+                                    } else {
+                                      void handleBroadcastScheduleAnnouncement(item, currentSelectedKey, true);
+                                    }
+                                  }}
+                                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-bold transition-colors shadow-2xs cursor-pointer whitespace-nowrap disabled:opacity-50 ${
+                                    activeBroadcastCommand?.scheduleId === item.id
+                                      ? 'bg-rose-600 hover:bg-rose-700 text-white'
+                                      : 'bg-blue-600 hover:bg-blue-700 text-white'
+                                  }`}
+                                  title={
+                                    activeBroadcastCommand?.scheduleId === item.id
+                                      ? 'Klik untuk hentikan siaran di semua perangkat'
+                                      : `Putar pengumuman KA ${item.feederTrainNo} serentak di semua perangkat terbuka`
+                                  }
+                                >
+                                  {activeBroadcastCommand?.scheduleId === item.id ? (
+                                    <>
+                                      <VolumeX className="w-3.5 h-3.5" />
+                                      <span>Stop Semua</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Megaphone className="w-3.5 h-3.5" />
+                                      <span>Semua Perangkat</span>
+                                    </>
+                                  )}
+                                </button>
+
                                 <select
                                   value={currentSelectedKey}
                                   onChange={(e) =>
@@ -1859,6 +2410,19 @@ export const AdminScheduleDashboard: React.FC<AdminScheduleDashboardProps> = ({
       {/* ===================================================================== */}
       {activeSection === 'audio' && (
         <div className="space-y-5">
+          {/* Akun Konfigurasi Sound per Perangkat / Hardware */}
+          <AdminSoundAccountsPanel
+            appSettings={appSettings}
+            onAccountSwitched={(account) => {
+              if (volumeSaveTimerRef.current) {
+                clearTimeout(volumeSaveTimerRef.current);
+              }
+              isLocalVolumeDirtyRef.current = false;
+              setVolumeSaveStatus('idle');
+              onSoundAccountChanged?.(account);
+            }}
+          />
+
           {/* Pengaturan Audio Universal (2 Menit Sebelum Gate In Dibuka / Prioritas Boarding) */}
           <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 shadow-xs">
             <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
@@ -1924,15 +2488,19 @@ export const AdminScheduleDashboard: React.FC<AdminScheduleDashboardProps> = ({
                           releasePreviewAudio(audioElement);
                           setPlayingAudioId(null);
                         }
-                        const playableSrc = await resolvePlayableAudioSrc(appSettings.universalPreOpenUrl!);
+                        const [playableSrc, effectiveVol] = await Promise.all([
+                          resolvePlayableAudioSrc(appSettings.universalPreOpenUrl!),
+                          resolveSyncedVolume(),
+                        ]);
                         await ensureAudioContextReady();
                         const aud = new Audio();
                         aud.preload = 'auto';
                         audioMeterDetachRef.current = connectAudioElementToMeter(
                           aud,
-                          testVolume,
+                          effectiveVol,
                           appSettings.universalPreOpenFileName || 'Audio Universal',
-                          playableSrc
+                          playableSrc,
+                          extractAudioKeyFromUrl(appSettings.universalPreOpenUrl)
                         );
                         aud.onended = () => {
                           releasePreviewAudio(aud);
@@ -1963,6 +2531,19 @@ export const AdminScheduleDashboard: React.FC<AdminScheduleDashboardProps> = ({
                   >
                     {universalPlaying ? <Pause className="w-4 h-4 text-blue-600" /> : <Play className="w-4 h-4 text-blue-600" />}
                     <span>{universalPlaying ? 'Jeda Suara' : 'Putar Audio Universal'}</span>
+                  </button>
+                )}
+
+                {appSettings?.universalPreOpenUrl && (
+                  <button
+                    type="button"
+                    disabled={isSendingBroadcast}
+                    onClick={() => void handleBroadcastUniversal(true)}
+                    className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-bold transition-colors flex items-center gap-2 cursor-pointer shadow-xs whitespace-nowrap"
+                    title="Putar audio universal ini serentak di seluruh perangkat terbuka"
+                  >
+                    <Megaphone className="w-4 h-4" />
+                    <span>Siarkan Semua Perangkat</span>
                   </button>
                 )}
 
@@ -1997,14 +2578,18 @@ export const AdminScheduleDashboard: React.FC<AdminScheduleDashboardProps> = ({
 
               <div className="text-xs font-mono-tabular text-slate-500 flex items-center gap-2 self-end sm:self-center flex-shrink-0">
                 {volumeSaveStatus === 'saving' ? (
-                  <span className="text-amber-700 font-semibold">Menyimpan ke PIDS...</span>
+                  <span className="text-amber-700 font-semibold">
+                    Menyimpan ke {appSettings?.soundAccountName || 'Akun Utama'}...
+                  </span>
                 ) : volumeSaveStatus === 'saved' ? (
                   <span className="text-emerald-700 font-semibold flex items-center gap-1">
                     <CheckCircle className="w-3.5 h-3.5" />
-                    Tersimpan &amp; Sinkron TV PIDS
+                    Tersimpan · {appSettings?.soundAccountName || 'Akun Utama'}
                   </span>
                 ) : (
-                  <span className="text-slate-500">Sinkron ke seluruh layar PIDS</span>
+                  <span className="text-slate-500">
+                    Akun: <strong className="text-slate-800 font-sans">{appSettings?.soundAccountName || 'Akun Utama (Default)'}</strong>
+                  </span>
                 )}
               </div>
             </div>
@@ -2163,75 +2748,148 @@ export const AdminScheduleDashboard: React.FC<AdminScheduleDashboardProps> = ({
               </div>
             </div>
 
-            {/* Uji Bel Pembuka & Penutup */}
-            <div className="pt-3 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <div className="w-8 h-8 rounded-lg bg-slate-100 border border-slate-200 text-slate-600 flex items-center justify-center flex-shrink-0">
-                  <Bell className="w-4 h-4 text-blue-600" />
+            {/* Kontrol Volume Chime & Uji Bel Pembuka / Penutup */}
+            <div className="pt-3 border-t border-slate-100 space-y-3">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="w-8 h-8 rounded-lg bg-slate-100 border border-slate-200 text-slate-600 flex items-center justify-center flex-shrink-0">
+                    <Bell className="w-4 h-4 text-blue-600" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-slate-900">
+                      Volume &amp; Uji Bel Chime Stasiun
+                    </div>
+                    <div className="text-[11px] text-slate-500">
+                      Pembuka (E5 → G#5 → B5 → E6) &amp; Penutup (E6 → B5 → G#5 → E5) disetel di {chimeVolumePercent}% ({(20 * Math.log10(Math.max(0.01, chimeVolumePercent / 100))).toFixed(1)} dB dari level awal).
+                    </div>
+                  </div>
                 </div>
-                <div className="min-w-0">
-                  <div className="text-xs font-bold text-slate-900">
-                    Karakter Bel Pembuka &amp; Penutup Stasiun
-                  </div>
-                  <div className="text-[11px] text-slate-500">
-                    Pembuka memakai chime stasiun 4-nada naik (E5 → G#5 → B5 → E6); Penutup memakai chime 4-nada turun (E6 → B5 → G#5 → E5).
-                  </div>
+
+                <div className="flex items-center gap-2 flex-wrap flex-shrink-0">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      if (testingBell === 'open') {
+                        stopCurrentAlertAudio();
+                        setTestingBell(null);
+                        return;
+                      }
+                      stopCurrentAlertAudio();
+                      handleStopManualAnnouncement();
+                      unlockAudio();
+                      setTestingBell('open');
+                      const effectiveVol = await resolveSyncedVolume();
+                      await playStationChime(effectiveVol);
+                      setTestingBell((curr) => (curr === 'open' ? null : curr));
+                    }}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0 border ${
+                      testingBell === 'open'
+                        ? 'bg-blue-600 text-white border-blue-600'
+                        : 'bg-white hover:bg-slate-50 text-slate-700 border-slate-300'
+                    }`}
+                  >
+                    <BellRing className="w-3.5 h-3.5" />
+                    <span>{testingBell === 'open' ? 'Memutar Pembuka...' : 'Tes Bel Pembuka'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      if (testingBell === 'close') {
+                        stopCurrentAlertAudio();
+                        setTestingBell(null);
+                        return;
+                      }
+                      stopCurrentAlertAudio();
+                      handleStopManualAnnouncement();
+                      unlockAudio();
+                      setTestingBell('close');
+                      const effectiveVol = await resolveSyncedVolume();
+                      await playStationClosingChime(effectiveVol);
+                      setTestingBell((curr) => (curr === 'close' ? null : curr));
+                    }}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0 border ${
+                      testingBell === 'close'
+                        ? 'bg-emerald-600 text-white border-emerald-600'
+                        : 'bg-white hover:bg-slate-50 text-slate-700 border-slate-300'
+                    }`}
+                  >
+                    <Bell className="w-3.5 h-3.5" />
+                    <span>{testingBell === 'close' ? 'Memutar Penutup...' : 'Tes Bel Penutup'}</span>
+                  </button>
                 </div>
               </div>
 
-              <div className="flex items-center gap-2 flex-wrap flex-shrink-0">
-                <button
-                  type="button"
-                  onClick={async () => {
-                    if (testingBell === 'open') {
-                      stopCurrentAlertAudio();
-                      setTestingBell(null);
-                      return;
-                    }
-                    stopCurrentAlertAudio();
-                    handleStopManualAnnouncement();
-                    unlockAudio();
-                    setTestingBell('open');
-                    await playStationChime(testVolume);
-                    setTestingBell((curr) => (curr === 'open' ? null : curr));
-                  }}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0 border ${
-                    testingBell === 'open'
-                      ? 'bg-blue-600 text-white border-blue-600'
-                      : 'bg-white hover:bg-slate-50 text-slate-700 border-slate-300'
-                  }`}
-                >
-                  <BellRing className="w-3.5 h-3.5" />
-                  <span>{testingBell === 'open' ? 'Memutar Pembuka...' : 'Tes Bel Pembuka'}</span>
-                </button>
+              <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 flex flex-col md:flex-row md:items-center gap-3 justify-between">
+                <div className="flex-1 min-w-0">
+                  <div className="flex items-center justify-between text-[11px] mb-1">
+                    <span className="text-slate-700 font-semibold">Level Volume Chime</span>
+                    <span className="font-mono-tabular font-bold text-blue-700">
+                      {chimeVolumePercent}% ({(20 * Math.log10(Math.max(0.01, chimeVolumePercent / 100))).toFixed(1)} dB)
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={5}
+                    max={100}
+                    step={1}
+                    value={chimeVolumePercent}
+                    onChange={(e) => handleChimeVolumeChange(Number(e.target.value))}
+                    className="w-full accent-blue-600 cursor-pointer"
+                    aria-label="Level Volume Bel Chime"
+                  />
+                </div>
 
-                <button
-                  type="button"
-                  onClick={async () => {
-                    if (testingBell === 'close') {
-                      stopCurrentAlertAudio();
-                      setTestingBell(null);
-                      return;
-                    }
-                    stopCurrentAlertAudio();
-                    handleStopManualAnnouncement();
-                    unlockAudio();
-                    setTestingBell('close');
-                    await playStationClosingChime(testVolume);
-                    setTestingBell((curr) => (curr === 'close' ? null : curr));
-                  }}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0 border ${
-                    testingBell === 'close'
-                      ? 'bg-emerald-600 text-white border-emerald-600'
-                      : 'bg-white hover:bg-slate-50 text-slate-700 border-slate-300'
-                  }`}
-                >
-                  <Bell className="w-3.5 h-3.5" />
-                  <span>{testingBell === 'close' ? 'Memutar Penutup...' : 'Tes Bel Penutup'}</span>
-                </button>
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  {[
+                    { pct: 10, label: '10%' },
+                    { pct: 20, label: '20% (-80%)' },
+                    { pct: 40, label: '40%' },
+                    { pct: 80, label: '80%' },
+                    { pct: 100, label: '100%' },
+                  ].map((preset) => (
+                    <button
+                      key={preset.pct}
+                      type="button"
+                      onClick={() => handleChimeVolumeChange(preset.pct, true)}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-mono-tabular font-bold transition-colors cursor-pointer whitespace-nowrap shrink-0 border ${
+                        chimeVolumePercent === preset.pct
+                          ? 'bg-blue-600 text-white border-blue-600'
+                          : 'bg-white hover:bg-slate-100 text-slate-700 border-slate-300'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
               </div>
             </div>
           </div>
+
+          {/* Eksekusi Redaman Segmen per File Audio (3 Kategori Pengumuman) */}
+          <AdminSegmentDuckingPanel
+            schedules={internalSchedules}
+            appSettings={appSettings}
+            rules={segmentDuckingRules}
+            onSaveRules={handleSaveSegmentDuckingRules}
+            testVolume={testVolume}
+            tailDuckingEnabled={tailDuckingEnabled}
+            tailDuckingPercent={tailDuckingPercent}
+            tailDuckingSeconds={tailDuckingSeconds}
+            externalActivePlaying={Boolean(
+              manualPlayingScheduleId || playingAudioId || universalPlaying || monitorPlaying
+            )}
+            onPlayingStateChange={setSegmentPanelPlaying}
+            onStopAllAudio={() => {
+              handleStopManualAnnouncement();
+              if (audioElement) {
+                releasePreviewAudio(audioElement);
+                setAudioElement(null);
+              }
+              setPlayingAudioId(null);
+              setUniversalPlaying(false);
+            }}
+          />
 
           {/* Pengaturan Animasi Visual Gate Open / Close */}
           <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-4 shadow-xs">
@@ -2284,7 +2942,10 @@ export const AdminScheduleDashboard: React.FC<AdminScheduleDashboardProps> = ({
             appSettings={appSettings}
             testVolume={testVolume}
             onTestVolumeChange={(vol) => handleMasterVolumeChange(vol)}
-            externalActivePlaying={Boolean(manualPlayingScheduleId || playingAudioId || universalPlaying)}
+            externalActivePlaying={Boolean(
+              manualPlayingScheduleId || playingAudioId || universalPlaying || segmentPanelPlaying
+            )}
+            onPlayingStateChange={setMonitorPlaying}
             onStopAllAudio={() => {
               handleStopManualAnnouncement();
               if (audioElement) {

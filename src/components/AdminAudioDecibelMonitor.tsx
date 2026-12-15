@@ -11,13 +11,19 @@ import {
   Volume2,
 } from 'lucide-react';
 import { FeederSchedule } from '../data/scheduleData';
-import { AppSettings } from '../services/scheduleService';
+import {
+  AppSettings,
+  ensureAppSettingsLoaded,
+  hasLoadedAppSettingsFromDb,
+} from '../services/scheduleService';
 import {
   AudioMeterReading,
   connectAudioElementToMeter,
   ensureAudioContextReady,
   resetAudioMeterPeakHold,
   resolvePlayableAudioSrc,
+  setSegmentDuckingRules,
+  setTailDuckingConfig,
   subscribeAudioMeter,
 } from '../utils/audioAlert';
 
@@ -47,6 +53,7 @@ interface AdminAudioDecibelMonitorProps {
   onTestVolumeChange: (vol: number) => void;
   onStopAllAudio: () => void;
   externalActivePlaying: boolean;
+  onPlayingStateChange?: (playing: boolean) => void;
 }
 
 function dbfsToPercent(dbfs: number): number {
@@ -67,6 +74,7 @@ export const AdminAudioDecibelMonitor: React.FC<AdminAudioDecibelMonitorProps> =
   onTestVolumeChange,
   onStopAllAudio,
   externalActivePlaying,
+  onPlayingStateChange,
 }) => {
   const [meter, setMeter] = useState<AudioMeterReading>({
     isActive: false,
@@ -113,6 +121,7 @@ export const AdminAudioDecibelMonitor: React.FC<AdminAudioDecibelMonitorProps> =
       localAudioRef.current = null;
     }
     setLocalPlayingKey(null);
+    onPlayingStateChange?.(false);
   };
 
   useEffect(() => {
@@ -202,12 +211,26 @@ export const AdminAudioDecibelMonitor: React.FC<AdminAudioDecibelMonitorProps> =
     onStopAllAudio();
     stopLocalPlayer();
 
+    let effectiveVol = testVolume;
+    if (!hasLoadedAppSettingsFromDb()) {
+      const synced = await ensureAppSettingsLoaded();
+      if (typeof synced.masterVolume === 'number' && Number.isFinite(synced.masterVolume)) {
+        effectiveVol = Math.max(0.1, Math.min(1, synced.masterVolume));
+      }
+      setTailDuckingConfig({
+        enabled: synced.tailDuckingEnabled !== false,
+        tailPercent: typeof synced.tailDuckingPercent === 'number' ? synced.tailDuckingPercent : 10,
+        tailSeconds: typeof synced.tailDuckingSeconds === 'number' ? synced.tailDuckingSeconds : 6,
+      });
+      setSegmentDuckingRules(Array.isArray(synced.segmentDuckingRules) ? synced.segmentDuckingRules : []);
+    }
+
     const playableSrc = await resolvePlayableAudioSrc(target.streamUrl);
     await ensureAudioContextReady();
 
     const aud = new Audio();
     aud.preload = 'auto';
-    const detach = connectAudioElementToMeter(aud, testVolume, target.label, playableSrc);
+    const detach = connectAudioElementToMeter(aud, effectiveVol, target.label, playableSrc, target.key);
     localDetachRef.current = detach;
     localAudioRef.current = aud;
 
@@ -223,6 +246,7 @@ export const AdminAudioDecibelMonitor: React.FC<AdminAudioDecibelMonitorProps> =
     aud.defaultPlaybackRate = 1;
     aud.play().then(() => {
       setLocalPlayingKey(target.key);
+      onPlayingStateChange?.(true);
     }).catch(() => {
       stopLocalPlayer();
     });

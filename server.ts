@@ -80,24 +80,29 @@ async function autoSeedIfNeeded(database: any) {
     }
 
     const settingsColl = database.collection('settings');
-    const settingsDoc = await settingsColl.findOne({ _id: 'pids_config' });
+    let settingsDoc = await settingsColl.findOne({ _id: 'pids_config' });
     if (!settingsDoc) {
-      await settingsColl.insertOne({
+      settingsDoc = {
         _id: 'pids_config',
         gateAnimationEnabled: false,
         masterVolume: 0.8,
+        chimeVolumePercent: 20,
         tailDuckingEnabled: true,
         tailDuckingPercent: 10,
         tailDuckingSeconds: 6,
+        segmentDuckingRules: [],
         universalPreOpenUrl: '',
         universalPreOpenFileName: null,
         universalPreOpenEnUrl: '',
         universalPreOpenEnFileName: null,
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
-      });
+      };
+      await settingsColl.insertOne(settingsDoc);
       console.log('[MongoDB] Default settings initialized.');
     }
+
+    await ensureDefaultSoundAccount(database, settingsDoc);
 
     // Warm local disk + RAM audio cache in background without blocking startup
     void warmServerAudioCache(database).catch((err) => {
@@ -118,9 +123,316 @@ app.get('/api/health', async (req, res) => {
       status: 'ok',
       database: DB_NAME,
       time: new Date().toISOString(),
+      serverNowMs: Date.now(),
     });
   } catch (err: any) {
     res.status(500).json({ status: 'error', error: err.message });
+  }
+});
+
+// Lightweight server clock endpoint for exact WIB synchronization across all PIDS devices
+app.get('/api/time', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const nowMs = Date.now();
+  res.json({
+    serverNowMs: nowMs,
+    iso: new Date(nowMs).toISOString(),
+  });
+});
+
+// ======================== REAL-TIME MULTI-DEVICE BROADCAST HUB ========================
+interface BroadcastCommand {
+  commandId: string;
+  action: 'play' | 'stop';
+  issuedAtMs: number;
+  expiresAtMs: number;
+  scheduleId?: string;
+  whooshTrainNo?: string;
+  feederTrainNo?: string;
+  departureTime?: string;
+  announcementType?: string;
+  audioUrlId?: string;
+  audioUrlEn?: string;
+  label?: string;
+  includeChime?: boolean;
+  triggeredBy?: string;
+}
+
+interface BroadcastClient {
+  clientId: string;
+  role: 'pids' | 'admin';
+  accountName: string;
+  connectedAt: string;
+  res: express.Response;
+}
+
+const broadcastClients = new Map<string, BroadcastClient>();
+let latestBroadcastCommand: BroadcastCommand | null = null;
+const seenBroadcastIds = new Set<string>();
+
+function getBroadcastPresenceSummary() {
+  let pidsCount = 0;
+  let adminCount = 0;
+  const devices: Array<{ clientId: string; role: 'pids' | 'admin'; accountName: string; connectedAt: string }> = [];
+  for (const client of broadcastClients.values()) {
+    if (client.role === 'pids') pidsCount++;
+    else adminCount++;
+    devices.push({
+      clientId: client.clientId,
+      role: client.role,
+      accountName: client.accountName,
+      connectedAt: client.connectedAt,
+    });
+  }
+  return {
+    total: broadcastClients.size,
+    pidsCount,
+    adminCount,
+    devices,
+  };
+}
+
+function sendSseEvent(res: express.Response, eventName: string, data: unknown): boolean {
+  try {
+    res.write(`event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function fanoutBroadcastPresence() {
+  const summary = getBroadcastPresenceSummary();
+  for (const [id, client] of broadcastClients.entries()) {
+    const ok = sendSseEvent(client.res, 'presence', summary);
+    if (!ok) {
+      broadcastClients.delete(id);
+    }
+  }
+}
+
+function fanoutBroadcastCommand(command: BroadcastCommand): number {
+  latestBroadcastCommand = command;
+  seenBroadcastIds.add(command.commandId);
+  if (seenBroadcastIds.size > 100) {
+    const first = seenBroadcastIds.values().next().value;
+    if (first) seenBroadcastIds.delete(first);
+  }
+
+  let delivered = 0;
+  const payload = { ...command, serverNowMs: Date.now() };
+  for (const [id, client] of broadcastClients.entries()) {
+    const ok = sendSseEvent(client.res, 'broadcast', payload);
+    if (ok) {
+      delivered++;
+    } else {
+      broadcastClients.delete(id);
+    }
+  }
+  return delivered;
+}
+
+// Keep SSE connections alive & keep client clocks accurate every 20s
+setInterval(() => {
+  if (broadcastClients.size === 0) return;
+  const payload = { serverNowMs: Date.now() };
+  for (const [id, client] of broadcastClients.entries()) {
+    const ok = sendSseEvent(client.res, 'ping', payload);
+    if (!ok) {
+      broadcastClients.delete(id);
+    }
+  }
+}, 20000);
+
+// Cross-instance MongoDB broadcast check (only runs when clients are connected on this instance)
+let broadcastPollInFlight = false;
+setInterval(() => {
+  if (broadcastClients.size === 0 || broadcastPollInFlight) return;
+  broadcastPollInFlight = true;
+  void (async () => {
+    try {
+      const database = await getDb();
+      const doc = await database.collection('settings').findOne({ _id: 'pids_broadcast' });
+      const cmd = doc?.lastCommand as BroadcastCommand | undefined;
+      if (
+        cmd &&
+        cmd.commandId &&
+        !seenBroadcastIds.has(cmd.commandId) &&
+        typeof cmd.expiresAtMs === 'number' &&
+        cmd.expiresAtMs > Date.now()
+      ) {
+        fanoutBroadcastCommand(cmd);
+      }
+    } catch {
+      // ignore transient DB check failures
+    } finally {
+      broadcastPollInFlight = false;
+    }
+  })();
+}, 2500);
+
+app.get('/api/broadcast/stream', (req, res) => {
+  const rawClientId = typeof req.query.clientId === 'string' ? req.query.clientId.trim() : '';
+  const clientId = rawClientId || `dev_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const role: 'pids' | 'admin' = req.query.role === 'admin' ? 'admin' : 'pids';
+  const accountName =
+    typeof req.query.accountName === 'string' && req.query.accountName.trim()
+      ? req.query.accountName.trim().slice(0, 60)
+      : 'Akun Utama (Default)';
+
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  // Replace stale socket if same clientId reconnects
+  const prev = broadcastClients.get(clientId);
+  if (prev && prev.res !== res) {
+    try {
+      prev.res.end();
+    } catch {
+      // ignore
+    }
+  }
+
+  broadcastClients.set(clientId, {
+    clientId,
+    role,
+    accountName,
+    connectedAt: new Date().toISOString(),
+    res,
+  });
+
+  const nowMs = Date.now();
+  const activeCommand =
+    latestBroadcastCommand && latestBroadcastCommand.expiresAtMs > nowMs
+      ? latestBroadcastCommand
+      : null;
+
+  sendSseEvent(res, 'hello', {
+    clientId,
+    serverNowMs: nowMs,
+    summary: getBroadcastPresenceSummary(),
+    lastCommand: activeCommand,
+  });
+
+  fanoutBroadcastPresence();
+
+  req.on('close', () => {
+    const current = broadcastClients.get(clientId);
+    if (current && current.res === res) {
+      broadcastClients.delete(clientId);
+      fanoutBroadcastPresence();
+    }
+  });
+});
+
+app.get('/api/broadcast/state', async (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const nowMs = Date.now();
+  let cmd = latestBroadcastCommand && latestBroadcastCommand.expiresAtMs > nowMs ? latestBroadcastCommand : null;
+  if (!cmd) {
+    try {
+      const database = await getDb();
+      const doc = await database.collection('settings').findOne({ _id: 'pids_broadcast' });
+      const dbCmd = doc?.lastCommand as BroadcastCommand | undefined;
+      if (dbCmd && dbCmd.expiresAtMs > nowMs) {
+        cmd = dbCmd;
+        latestBroadcastCommand = dbCmd;
+      }
+    } catch {
+      // non-fatal
+    }
+  }
+  res.json({
+    serverNowMs: nowMs,
+    summary: getBroadcastPresenceSummary(),
+    lastCommand: cmd,
+  });
+});
+
+app.post('/api/broadcast/play', async (req, res) => {
+  try {
+    const body = req.body || {};
+    const nowMs = Date.now();
+    const command: BroadcastCommand = {
+      commandId: `bcast_${nowMs}_${crypto.randomBytes(4).toString('hex')}`,
+      action: 'play',
+      issuedAtMs: nowMs,
+      expiresAtMs: nowMs + 15000,
+      scheduleId: typeof body.scheduleId === 'string' ? body.scheduleId.trim() : undefined,
+      whooshTrainNo: typeof body.whooshTrainNo === 'string' ? body.whooshTrainNo.trim() : undefined,
+      feederTrainNo: typeof body.feederTrainNo === 'string' ? body.feederTrainNo.trim() : undefined,
+      departureTime: typeof body.departureTime === 'string' ? body.departureTime.trim() : undefined,
+      announcementType: typeof body.announcementType === 'string' ? body.announcementType.trim() : 'auto',
+      audioUrlId: typeof body.audioUrlId === 'string' ? sanitizeAudioField(body.audioUrlId.trim()) : undefined,
+      audioUrlEn: typeof body.audioUrlEn === 'string' ? sanitizeAudioField(body.audioUrlEn.trim()) : undefined,
+      label: typeof body.label === 'string' ? body.label.trim().slice(0, 140) : 'Pengumuman Siaran Langsung',
+      includeChime: body.includeChime !== false,
+      triggeredBy: typeof body.triggeredBy === 'string' ? body.triggeredBy.trim().slice(0, 80) : 'Dashboard Admin',
+    };
+
+    if (!command.audioUrlId && !command.audioUrlEn && !command.scheduleId) {
+      return res.status(400).json({ error: 'Target jadwal atau URL audio wajib diisi untuk siaran.' });
+    }
+
+    const deliveredClients = fanoutBroadcastCommand(command);
+
+    // Persist asynchronously to MongoDB so any other Cloud Run instance receives it too
+    void getDb()
+      .then((database) =>
+        database.collection('settings').updateOne(
+          { _id: 'pids_broadcast' },
+          { $set: { lastCommand: command, updatedAt: new Date(nowMs).toISOString() } },
+          { upsert: true }
+        )
+      )
+      .catch(() => {});
+
+    res.json({
+      ok: true,
+      command,
+      deliveredClients,
+      summary: getBroadcastPresenceSummary(),
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: 'Gagal mengirim perintah siaran: ' + err.message });
+  }
+});
+
+app.post('/api/broadcast/stop', async (req, res) => {
+  try {
+    const nowMs = Date.now();
+    const command: BroadcastCommand = {
+      commandId: `bstop_${nowMs}_${crypto.randomBytes(4).toString('hex')}`,
+      action: 'stop',
+      issuedAtMs: nowMs,
+      expiresAtMs: nowMs + 10000,
+      triggeredBy:
+        typeof req.body?.triggeredBy === 'string' ? req.body.triggeredBy.trim().slice(0, 80) : 'Dashboard Admin',
+    };
+
+    const deliveredClients = fanoutBroadcastCommand(command);
+
+    void getDb()
+      .then((database) =>
+        database.collection('settings').updateOne(
+          { _id: 'pids_broadcast' },
+          { $set: { lastCommand: command, updatedAt: new Date(nowMs).toISOString() } },
+          { upsert: true }
+        )
+      )
+      .catch(() => {});
+
+    res.json({
+      ok: true,
+      command,
+      deliveredClients,
+      summary: getBroadcastPresenceSummary(),
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: 'Gagal menghentikan siaran: ' + err.message });
   }
 });
 
@@ -196,9 +508,25 @@ async function resolveAudioMetaMap(database: any): Promise<Map<string, { key: st
   return resolvedMap;
 }
 
+// Short-TTL in-memory cache for /api/schedules so 5+ polling TVs never saturate MongoDB Atlas WAN
+let cachedSchedulesResponse: { data: any[]; fetchedAt: number } | null = null;
+const SCHEDULES_RESPONSE_CACHE_TTL_MS = 4000;
+
+function invalidateSchedulesResponseCache() {
+  cachedSchedulesResponse = null;
+}
+
 // GET all schedules (lightweight metadata + /api/audio/stream/... links, zero base64 payload)
 app.get('/api/schedules', async (req, res) => {
   try {
+    if (
+      cachedSchedulesResponse &&
+      Date.now() - cachedSchedulesResponse.fetchedAt < SCHEDULES_RESPONSE_CACHE_TTL_MS &&
+      req.query.fresh !== '1'
+    ) {
+      return res.json(cachedSchedulesResponse.data);
+    }
+
     const database = await getDb();
     const schedulesColl = database.collection('schedules');
     const [items, audioMetaMap] = await Promise.all([
@@ -292,6 +620,7 @@ app.get('/api/schedules', async (req, res) => {
       return cleanDoc;
     });
 
+    cachedSchedulesResponse = { data: sanitized, fetchedAt: Date.now() };
     res.json(sanitized);
   } catch (err: any) {
     console.error('Error fetching schedules:', err);
@@ -316,6 +645,7 @@ app.put('/api/schedules/:id', async (req, res) => {
       { $set: cleanUpdates },
       { upsert: true }
     );
+    invalidateSchedulesResponseCache();
 
     const updated = await schedulesColl.findOne(
       { _id: id },
@@ -356,6 +686,7 @@ app.delete('/api/schedules/:id', async (req, res) => {
 
     await schedulesColl.deleteOne({ _id: id });
     await audioColl.deleteMany({ scheduleId: id });
+    invalidateSchedulesResponseCache();
 
     res.json({ success: true, deletedId: id });
   } catch (err: any) {
@@ -412,6 +743,7 @@ app.post('/api/schedules/clear-audios', async (req, res) => {
 
     await audioColl.deleteMany({});
     await clearServerAudioCache();
+    invalidateSchedulesResponseCache();
     res.json({ success: true, message: 'All schedule audios cleared' });
   } catch (err: any) {
     res.status(500).json({ error: 'Failed to clear audios: ' + err.message });
@@ -432,6 +764,7 @@ app.post('/api/schedules/reset', async (req, res) => {
       updatedAt: new Date().toISOString(),
     }));
     await schedulesColl.insertMany(docs);
+    invalidateSchedulesResponseCache();
 
     res.json({ message: 'Schedules reset to defaults', count: docs.length });
   } catch (err: any) {
@@ -439,12 +772,366 @@ app.post('/api/schedules/reset', async (req, res) => {
   }
 });
 
-// GET settings (lightweight, strips legacy base64 and resolves universal audio stream URLs)
+const DEFAULT_SOUND_ACCOUNT_ID = 'default';
+const DEFAULT_SOUND_ACCOUNT_PIN = '121234';
+
+function sanitizeSegmentDuckingRules(raw: any) {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .slice(0, 300)
+    .filter(
+      (r) =>
+        r &&
+        (r.category === 'pre_open' || r.category === 'gate_open' || r.category === 'closing') &&
+        Number.isFinite(Number(r.startSec)) &&
+        Number.isFinite(Number(r.endSec)) &&
+        Number(r.endSec) > Number(r.startSec)
+    )
+    .map((r) => {
+      const rawKeys: string[] = Array.isArray(r.audioKeys)
+        ? Array.from(
+            new Set(
+              r.audioKeys
+                .filter((k: unknown) => typeof k === 'string' && k.trim() !== '')
+                .map((k: string) => k.trim().slice(0, 180))
+            )
+          ).slice(0, 100)
+        : [];
+      const singleKey =
+        rawKeys.length === 1
+          ? rawKeys[0]
+          : rawKeys.length === 0 && typeof r.audioKey === 'string' && r.audioKey.trim()
+          ? r.audioKey.trim().slice(0, 180)
+          : undefined;
+      const multiKeys = rawKeys.length > 1 ? rawKeys : undefined;
+
+      return {
+        id: String(
+          r.id ||
+            `${r.category}_${singleKey || (multiKeys ? `multi${multiKeys.length}` : 'all')}_${r.startSec}_${r.endSec}`
+        ).slice(0, 120),
+        category: r.category as 'pre_open' | 'gate_open' | 'closing',
+        ...(singleKey ? { audioKey: singleKey } : {}),
+        ...(multiKeys ? { audioKeys: multiKeys } : {}),
+        ...(singleKey && typeof r.fileName === 'string' && r.fileName.trim()
+          ? { fileName: r.fileName.trim().slice(0, 200) }
+          : {}),
+        ...(typeof r.label === 'string' && r.label.trim()
+          ? { label: r.label.trim().slice(0, 120) }
+          : {}),
+        startSec: Math.max(0, Number(Number(r.startSec).toFixed(2))),
+        endSec: Math.max(0.1, Number(Number(r.endSec).toFixed(2))),
+        volumePercent: Math.max(5, Math.min(100, Math.round(Number(r.volumePercent) || 50))),
+        enabled: r.enabled !== false,
+      };
+    });
+}
+
+function resolveAudioSettings(src: any) {
+  return {
+    masterVolume:
+      typeof src?.masterVolume === 'number' && Number.isFinite(src.masterVolume)
+        ? Math.max(0.1, Math.min(1, Number(src.masterVolume.toFixed(2))))
+        : 0.8,
+    chimeVolumePercent:
+      typeof src?.chimeVolumePercent === 'number' && Number.isFinite(src.chimeVolumePercent)
+        ? Math.max(5, Math.min(100, Math.round(src.chimeVolumePercent)))
+        : 20,
+    tailDuckingEnabled:
+      typeof src?.tailDuckingEnabled === 'boolean' ? src.tailDuckingEnabled : true,
+    tailDuckingPercent:
+      typeof src?.tailDuckingPercent === 'number' && Number.isFinite(src.tailDuckingPercent)
+        ? Math.max(5, Math.min(100, Math.round(src.tailDuckingPercent)))
+        : 10,
+    tailDuckingSeconds:
+      typeof src?.tailDuckingSeconds === 'number' && Number.isFinite(src.tailDuckingSeconds)
+        ? Math.max(1.0, Math.min(15.0, Number(src.tailDuckingSeconds.toFixed(2))))
+        : 6,
+    segmentDuckingRules: sanitizeSegmentDuckingRules(src?.segmentDuckingRules),
+  };
+}
+
+function sanitizeSoundPin(raw: unknown): string | null {
+  if (typeof raw !== 'string' && typeof raw !== 'number') return null;
+  const digits = String(raw).replace(/\D/g, '');
+  if (digits.length < 4 || digits.length > 6) return null;
+  return digits;
+}
+
+function buildSoundAccountSlug(name: string): string {
+  const slug = name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 28);
+  const suffix = Math.random().toString(36).slice(2, 7);
+  return `${slug || 'akun'}-${suffix}`;
+}
+
+function toPublicSoundAccount(doc: any) {
+  return {
+    id: String(doc._id || doc.id),
+    name: String(doc.name || 'Akun Utama (Default)'),
+    hardwareLabel: String(doc.hardwareLabel || ''),
+    isDefault: doc._id === DEFAULT_SOUND_ACCOUNT_ID || doc.isDefault === true,
+    pinLength: typeof doc.pin === 'string' ? doc.pin.length : 6,
+    soundConfig: resolveAudioSettings(doc.soundConfig),
+    createdAt: doc.createdAt || null,
+    updatedAt: doc.updatedAt || null,
+  };
+}
+
+async function ensureDefaultSoundAccount(database: any, existingSettingsDoc?: any) {
+  const accountsColl = database.collection('sound_accounts');
+  const existingDefault = await accountsColl.findOne({ _id: DEFAULT_SOUND_ACCOUNT_ID });
+  if (existingDefault) {
+    return existingDefault;
+  }
+
+  const settingsDoc =
+    existingSettingsDoc || (await database.collection('settings').findOne({ _id: 'pids_config' }));
+  const now = new Date().toISOString();
+  const doc = {
+    _id: DEFAULT_SOUND_ACCOUNT_ID,
+    name: 'Akun Utama (Default)',
+    hardwareLabel: 'Perangkat Utama / Default TOA',
+    pin: DEFAULT_SOUND_ACCOUNT_PIN,
+    isDefault: true,
+    soundConfig: resolveAudioSettings(settingsDoc),
+    createdAt: now,
+    updatedAt: now,
+  };
+  try {
+    await accountsColl.insertOne(doc);
+    console.log('[MongoDB] Default sound configuration account initialized from pids_config.');
+    return doc;
+  } catch {
+    return (await accountsColl.findOne({ _id: DEFAULT_SOUND_ACCOUNT_ID })) || doc;
+  }
+}
+
+// ======================== SOUND CONFIG ACCOUNTS ROUTES ========================
+
+// LIST all sound configuration accounts (PIN is never exposed)
+app.get('/api/sound-accounts', async (_req, res) => {
+  try {
+    const database = await getDb();
+    await ensureDefaultSoundAccount(database);
+    const docs = await database
+      .collection('sound_accounts')
+      .find({})
+      .sort({ isDefault: -1, createdAt: 1 })
+      .toArray();
+    res.json(docs.map(toPublicSoundAccount));
+  } catch (err: any) {
+    res.status(500).json({ error: 'Gagal memuat daftar akun konfigurasi sound: ' + err.message });
+  }
+});
+
+// LOGIN via PIN (optionally targeting a specific accountId)
+app.post('/api/sound-accounts/login', async (req, res) => {
+  try {
+    const cleanPin = sanitizeSoundPin(req.body?.pin);
+    const requestedAccountId =
+      typeof req.body?.accountId === 'string' && req.body.accountId.trim()
+        ? req.body.accountId.trim()
+        : null;
+
+    if (!cleanPin) {
+      return res.status(400).json({ error: 'PIN harus berupa 4 hingga 6 digit angka.' });
+    }
+
+    const database = await getDb();
+    await ensureDefaultSoundAccount(database);
+    const accountsColl = database.collection('sound_accounts');
+
+    if (requestedAccountId) {
+      const target = await accountsColl.findOne({ _id: requestedAccountId });
+      if (!target) {
+        return res.status(404).json({ error: 'Akun konfigurasi sound tidak ditemukan.' });
+      }
+      if (String(target.pin) !== cleanPin) {
+        return res.status(401).json({
+          error: `PIN salah untuk akun "${target.name}".`,
+        });
+      }
+      return res.json({ ok: true, account: toPublicSoundAccount(target) });
+    }
+
+    const matched = await accountsColl.findOne({ pin: cleanPin });
+    if (!matched) {
+      return res.status(401).json({
+        error: 'PIN salah atau tidak cocok dengan akun konfigurasi mana pun.',
+      });
+    }
+
+    res.json({ ok: true, account: toPublicSoundAccount(matched) });
+  } catch (err: any) {
+    res.status(500).json({ error: 'Gagal memverifikasi PIN: ' + err.message });
+  }
+});
+
+// CREATE new sound configuration account
+app.post('/api/sound-accounts', async (req, res) => {
+  try {
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 80) : '';
+    const hardwareLabel =
+      typeof req.body?.hardwareLabel === 'string'
+        ? req.body.hardwareLabel.trim().slice(0, 120)
+        : '';
+    const cleanPin = sanitizeSoundPin(req.body?.pin);
+    const copyFromAccountId =
+      typeof req.body?.copyFromAccountId === 'string' && req.body.copyFromAccountId.trim()
+        ? req.body.copyFromAccountId.trim()
+        : null;
+
+    if (!name) {
+      return res.status(400).json({ error: 'Nama akun wajib diisi.' });
+    }
+    if (!cleanPin) {
+      return res.status(400).json({ error: 'PIN login harus 4 hingga 6 digit angka.' });
+    }
+
+    const database = await getDb();
+    const defaultAcc = await ensureDefaultSoundAccount(database);
+    const accountsColl = database.collection('sound_accounts');
+
+    const duplicatePin = await accountsColl.findOne({ pin: cleanPin });
+    if (duplicatePin) {
+      return res.status(409).json({
+        error: `PIN sudah dipakai oleh akun "${duplicatePin.name}". Gunakan PIN yang berbeda.`,
+      });
+    }
+
+    let sourceConfig = resolveAudioSettings(defaultAcc.soundConfig);
+    if (copyFromAccountId) {
+      const sourceAcc = await accountsColl.findOne({ _id: copyFromAccountId });
+      if (sourceAcc) {
+        sourceConfig = resolveAudioSettings(sourceAcc.soundConfig);
+      }
+    } else if (req.body?.soundConfig && typeof req.body.soundConfig === 'object') {
+      sourceConfig = resolveAudioSettings(req.body.soundConfig);
+    }
+
+    const now = new Date().toISOString();
+    const doc = {
+      _id: buildSoundAccountSlug(name),
+      name,
+      hardwareLabel,
+      pin: cleanPin,
+      isDefault: false,
+      soundConfig: sourceConfig,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    await accountsColl.insertOne(doc);
+    res.status(201).json(toPublicSoundAccount(doc));
+  } catch (err: any) {
+    res.status(500).json({ error: 'Gagal membuat akun konfigurasi sound: ' + err.message });
+  }
+});
+
+// UPDATE sound configuration account metadata / PIN
+app.put('/api/sound-accounts/:id', async (req, res) => {
+  try {
+    const id = String(req.params.id || '').trim();
+    if (!id) {
+      return res.status(400).json({ error: 'ID akun tidak valid.' });
+    }
+
+    const database = await getDb();
+    await ensureDefaultSoundAccount(database);
+    const accountsColl = database.collection('sound_accounts');
+
+    const existing = await accountsColl.findOne({ _id: id });
+    if (!existing) {
+      return res.status(404).json({ error: 'Akun konfigurasi sound tidak ditemukan.' });
+    }
+
+    const updates: Record<string, any> = { updatedAt: new Date().toISOString() };
+
+    if (typeof req.body?.name === 'string') {
+      const cleanName = req.body.name.trim().slice(0, 80);
+      if (!cleanName) {
+        return res.status(400).json({ error: 'Nama akun tidak boleh kosong.' });
+      }
+      updates.name = cleanName;
+    }
+
+    if (typeof req.body?.hardwareLabel === 'string') {
+      updates.hardwareLabel = req.body.hardwareLabel.trim().slice(0, 120);
+    }
+
+    if (req.body?.pin !== undefined && String(req.body.pin).trim() !== '') {
+      const cleanPin = sanitizeSoundPin(req.body.pin);
+      if (!cleanPin) {
+        return res.status(400).json({ error: 'PIN baru harus 4 hingga 6 digit angka.' });
+      }
+      const duplicatePin = await accountsColl.findOne({ pin: cleanPin, _id: { $ne: id } });
+      if (duplicatePin) {
+        return res.status(409).json({
+          error: `PIN sudah dipakai oleh akun "${duplicatePin.name}". Gunakan PIN lain.`,
+        });
+      }
+      updates.pin = cleanPin;
+    }
+
+    if (req.body?.soundConfig && typeof req.body.soundConfig === 'object') {
+      const mergedSound = resolveAudioSettings({
+        ...(existing.soundConfig || {}),
+        ...req.body.soundConfig,
+      });
+      updates.soundConfig = mergedSound;
+      if (id === DEFAULT_SOUND_ACCOUNT_ID) {
+        await database.collection('settings').updateOne(
+          { _id: 'pids_config' },
+          { $set: { ...mergedSound, updatedAt: updates.updatedAt } },
+          { upsert: true }
+        );
+      }
+    }
+
+    await accountsColl.updateOne({ _id: id }, { $set: updates });
+    const updated = await accountsColl.findOne({ _id: id });
+    res.json(toPublicSoundAccount(updated));
+  } catch (err: any) {
+    res.status(500).json({ error: 'Gagal memperbarui akun konfigurasi sound: ' + err.message });
+  }
+});
+
+// DELETE non-default sound configuration account
+app.delete('/api/sound-accounts/:id', async (req, res) => {
+  try {
+    const id = String(req.params.id || '').trim();
+    if (!id || id === DEFAULT_SOUND_ACCOUNT_ID) {
+      return res.status(400).json({ error: 'Akun Utama (Default) tidak dapat dihapus.' });
+    }
+
+    const database = await getDb();
+    const accountsColl = database.collection('sound_accounts');
+    const result = await accountsColl.deleteOne({ _id: id });
+    if (result.deletedCount === 0) {
+      return res.status(404).json({ error: 'Akun konfigurasi sound tidak ditemukan.' });
+    }
+
+    res.json({ deleted: true, id });
+  } catch (err: any) {
+    res.status(500).json({ error: 'Gagal menghapus akun konfigurasi sound: ' + err.message });
+  }
+});
+
+// GET settings (merges global PIDS config with requested sound account's audio config)
 app.get('/api/settings', async (req, res) => {
   try {
     const database = await getDb();
     const settingsColl = database.collection('settings');
     const audioColl = database.collection('audio_files');
+    const accountsColl = database.collection('sound_accounts');
+    const requestedAccountId =
+      typeof req.query?.accountId === 'string' && req.query.accountId.trim()
+        ? req.query.accountId.trim()
+        : DEFAULT_SOUND_ACCOUNT_ID;
 
     const [settings, universalDocs] = await Promise.all([
       settingsColl.findOne({ _id: 'pids_config' }),
@@ -455,6 +1142,15 @@ app.get('/api/settings', async (req, res) => {
         )
         .toArray(),
     ]);
+
+    const defaultAccount = await ensureDefaultSoundAccount(database, settings);
+    let activeAccount = defaultAccount;
+    if (requestedAccountId !== DEFAULT_SOUND_ACCOUNT_ID) {
+      const found = await accountsColl.findOne({ _id: requestedAccountId });
+      if (found) {
+        activeAccount = found;
+      }
+    }
 
     const universalIdDoc = universalDocs.find((d: any) => d._id === 'universal_pre_open');
     const universalEnDoc = universalDocs.find((d: any) => d._id === 'universal_pre_open_en');
@@ -474,97 +1170,149 @@ app.get('/api/settings', async (req, res) => {
         .catch(() => {});
     }
 
-    const resolveAudioSettings = (src: any) => ({
-      masterVolume:
-        typeof src?.masterVolume === 'number' && Number.isFinite(src.masterVolume)
-          ? Math.max(0.1, Math.min(1, Number(src.masterVolume.toFixed(2))))
-          : 0.8,
-      tailDuckingEnabled:
-        typeof src?.tailDuckingEnabled === 'boolean' ? src.tailDuckingEnabled : true,
-      tailDuckingPercent:
-        typeof src?.tailDuckingPercent === 'number' && Number.isFinite(src.tailDuckingPercent)
-          ? Math.max(5, Math.min(100, Math.round(src.tailDuckingPercent)))
-          : 10,
-      tailDuckingSeconds:
-        typeof src?.tailDuckingSeconds === 'number' && Number.isFinite(src.tailDuckingSeconds)
-          ? Math.max(1.0, Math.min(15.0, Number(src.tailDuckingSeconds.toFixed(2))))
-          : 6,
-    });
+    const activeAudioSource =
+      activeAccount && activeAccount.soundConfig ? activeAccount.soundConfig : settings;
 
-    if (settings) {
-      const { _id, ...rest } = settings;
-      res.json({
-        ...rest,
-        ...resolveAudioSettings(rest),
-        universalPreOpenUrl: universalIdDoc
-          ? buildAudioStreamUrl('universal_pre_open', universalIdDoc.updatedAt)
-          : '',
-        universalPreOpenFileName: rest.universalPreOpenFileName || universalIdDoc?.fileName || null,
-        universalPreOpenEnUrl: universalEnDoc
-          ? buildAudioStreamUrl('universal_pre_open_en', universalEnDoc.updatedAt)
-          : '',
-        universalPreOpenEnFileName: rest.universalPreOpenEnFileName || universalEnDoc?.fileName || null,
-      });
-    } else {
-      res.json({
-        gateAnimationEnabled: false,
-        ...resolveAudioSettings(null),
-        universalPreOpenUrl: universalIdDoc
-          ? buildAudioStreamUrl('universal_pre_open', universalIdDoc.updatedAt)
-          : '',
-        universalPreOpenFileName: universalIdDoc?.fileName || null,
-        universalPreOpenEnUrl: universalEnDoc
-          ? buildAudioStreamUrl('universal_pre_open_en', universalEnDoc.updatedAt)
-          : '',
-        universalPreOpenEnFileName: universalEnDoc?.fileName || null,
-      });
-    }
+    const baseRest = settings ? (({ _id, ...rest }) => rest)(settings) : { gateAnimationEnabled: false };
+
+    res.json({
+      ...baseRest,
+      ...resolveAudioSettings(activeAudioSource),
+      soundAccountId: String(activeAccount?._id || DEFAULT_SOUND_ACCOUNT_ID),
+      soundAccountName: String(activeAccount?.name || 'Akun Utama (Default)'),
+      soundAccountHardware: String(activeAccount?.hardwareLabel || ''),
+      universalPreOpenUrl: universalIdDoc
+        ? buildAudioStreamUrl('universal_pre_open', universalIdDoc.updatedAt)
+        : '',
+      universalPreOpenFileName: baseRest.universalPreOpenFileName || universalIdDoc?.fileName || null,
+      universalPreOpenEnUrl: universalEnDoc
+        ? buildAudioStreamUrl('universal_pre_open_en', universalEnDoc.updatedAt)
+        : '',
+      universalPreOpenEnFileName: baseRest.universalPreOpenEnFileName || universalEnDoc?.fileName || null,
+    });
   } catch (err: any) {
     res.status(500).json({ error: 'Failed to fetch settings: ' + err.message });
   }
 });
 
-// UPDATE settings
+// UPDATE settings (routes sound settings to active sound account, global settings to pids_config)
 app.put('/api/settings', async (req, res) => {
   try {
     const updates = req.body || {};
     const database = await getDb();
     const settingsColl = database.collection('settings');
+    const accountsColl = database.collection('sound_accounts');
 
-    const clean: any = { ...updates };
-    delete clean._id;
-    if ('universalPreOpenUrl' in clean) {
-      clean.universalPreOpenUrl = sanitizeAudioField(clean.universalPreOpenUrl);
-    }
-    if ('universalPreOpenEnUrl' in clean) {
-      clean.universalPreOpenEnUrl = sanitizeAudioField(clean.universalPreOpenEnUrl);
-    }
-    if ('masterVolume' in clean) {
-      const v = Number(clean.masterVolume);
-      clean.masterVolume = Number.isFinite(v) ? Math.max(0.1, Math.min(1, Number(v.toFixed(2)))) : 0.8;
-    }
-    if ('tailDuckingEnabled' in clean) {
-      clean.tailDuckingEnabled = Boolean(clean.tailDuckingEnabled);
-    }
-    if ('tailDuckingPercent' in clean) {
-      const p = Number(clean.tailDuckingPercent);
-      clean.tailDuckingPercent = Number.isFinite(p) ? Math.max(5, Math.min(100, Math.round(p))) : 10;
-    }
-    if ('tailDuckingSeconds' in clean) {
-      const s = Number(clean.tailDuckingSeconds);
-      clean.tailDuckingSeconds = Number.isFinite(s) ? Math.max(1.0, Math.min(15.0, Number(s.toFixed(2)))) : 6;
-    }
-    clean.updatedAt = new Date().toISOString();
+    const requestedAccountId =
+      (typeof req.query?.accountId === 'string' && req.query.accountId.trim()) ||
+      (typeof updates.accountId === 'string' && updates.accountId.trim()) ||
+      DEFAULT_SOUND_ACCOUNT_ID;
 
-    await settingsColl.updateOne(
-      { _id: 'pids_config' },
-      { $set: clean },
-      { upsert: true }
-    );
+    const defaultAccount = await ensureDefaultSoundAccount(database);
+    let targetAccount = defaultAccount;
+    if (requestedAccountId !== DEFAULT_SOUND_ACCOUNT_ID) {
+      const found = await accountsColl.findOne({ _id: requestedAccountId });
+      if (found) {
+        targetAccount = found;
+      }
+    }
+    const targetAccountId = String(targetAccount?._id || DEFAULT_SOUND_ACCOUNT_ID);
 
-    const updated = await settingsColl.findOne({ _id: 'pids_config' });
-    const { _id, ...rest } = updated || {};
-    res.json(rest || clean);
+    const now = new Date().toISOString();
+    const globalUpdates: Record<string, any> = {};
+    const soundUpdates: Record<string, any> = {};
+
+    if ('gateAnimationEnabled' in updates) {
+      globalUpdates.gateAnimationEnabled = Boolean(updates.gateAnimationEnabled);
+    }
+    if ('universalPreOpenUrl' in updates) {
+      globalUpdates.universalPreOpenUrl = sanitizeAudioField(updates.universalPreOpenUrl);
+    }
+    if ('universalPreOpenFileName' in updates) {
+      globalUpdates.universalPreOpenFileName = updates.universalPreOpenFileName ?? null;
+    }
+    if ('universalPreOpenEnUrl' in updates) {
+      globalUpdates.universalPreOpenEnUrl = sanitizeAudioField(updates.universalPreOpenEnUrl);
+    }
+    if ('universalPreOpenEnFileName' in updates) {
+      globalUpdates.universalPreOpenEnFileName = updates.universalPreOpenEnFileName ?? null;
+    }
+
+    if ('masterVolume' in updates) {
+      const v = Number(updates.masterVolume);
+      soundUpdates.masterVolume = Number.isFinite(v)
+        ? Math.max(0.1, Math.min(1, Number(v.toFixed(2))))
+        : 0.8;
+    }
+    if ('chimeVolumePercent' in updates) {
+      const c = Number(updates.chimeVolumePercent);
+      soundUpdates.chimeVolumePercent = Number.isFinite(c)
+        ? Math.max(5, Math.min(100, Math.round(c)))
+        : 20;
+    }
+    if ('tailDuckingEnabled' in updates) {
+      soundUpdates.tailDuckingEnabled = Boolean(updates.tailDuckingEnabled);
+    }
+    if ('tailDuckingPercent' in updates) {
+      const p = Number(updates.tailDuckingPercent);
+      soundUpdates.tailDuckingPercent = Number.isFinite(p)
+        ? Math.max(5, Math.min(100, Math.round(p)))
+        : 10;
+    }
+    if ('tailDuckingSeconds' in updates) {
+      const s = Number(updates.tailDuckingSeconds);
+      soundUpdates.tailDuckingSeconds = Number.isFinite(s)
+        ? Math.max(1.0, Math.min(15.0, Number(s.toFixed(2))))
+        : 6;
+    }
+    if ('segmentDuckingRules' in updates) {
+      soundUpdates.segmentDuckingRules = sanitizeSegmentDuckingRules(updates.segmentDuckingRules);
+    }
+
+    if (Object.keys(soundUpdates).length > 0) {
+      const mergedSoundConfig = resolveAudioSettings({
+        ...(targetAccount?.soundConfig || {}),
+        ...soundUpdates,
+      });
+      await accountsColl.updateOne(
+        { _id: targetAccountId },
+        {
+          $set: {
+            soundConfig: mergedSoundConfig,
+            updatedAt: now,
+          },
+        }
+      );
+
+      // Keep legacy pids_config mirrored for the default account only
+      if (targetAccountId === DEFAULT_SOUND_ACCOUNT_ID) {
+        Object.assign(globalUpdates, soundUpdates);
+      }
+    }
+
+    if (Object.keys(globalUpdates).length > 0) {
+      globalUpdates.updatedAt = now;
+      await settingsColl.updateOne(
+        { _id: 'pids_config' },
+        { $set: globalUpdates },
+        { upsert: true }
+      );
+    }
+
+    const [updatedSettings, updatedAccount] = await Promise.all([
+      settingsColl.findOne({ _id: 'pids_config' }),
+      accountsColl.findOne({ _id: targetAccountId }),
+    ]);
+
+    const baseRest = updatedSettings ? (({ _id, ...rest }) => rest)(updatedSettings) : {};
+    res.json({
+      ...baseRest,
+      ...resolveAudioSettings(updatedAccount?.soundConfig || baseRest),
+      soundAccountId: targetAccountId,
+      soundAccountName: String(updatedAccount?.name || 'Akun Utama (Default)'),
+      soundAccountHardware: String(updatedAccount?.hardwareLabel || ''),
+      updatedAt: now,
+    });
   } catch (err: any) {
     res.status(500).json({ error: 'Failed to update settings: ' + err.message });
   }
@@ -604,6 +1352,7 @@ app.post('/api/audio', async (req, res) => {
     await audioColl.updateOne({ _id: key }, { $set: record }, { upsert: true });
     await evictServerAudioCache(key);
     if (aliasFor) await evictServerAudioCache(aliasFor);
+    invalidateSchedulesResponseCache();
 
     if (!aliasFor && finalDataUrl) {
       const decoded = parseAudioDataUrlBuffer(finalDataUrl);
@@ -1089,6 +1838,7 @@ app.delete('/api/audio/:key', async (req, res) => {
 
     await audioColl.deleteMany({ $or: [{ _id: key }, { aliasFor: key }] });
     await evictServerAudioCache(key);
+    invalidateSchedulesResponseCache();
     res.json({ success: true, deletedKey: key });
   } catch (err: any) {
     res.status(500).json({ error: 'Failed to delete audio: ' + err.message });

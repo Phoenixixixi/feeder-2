@@ -49,6 +49,179 @@ export function getTailDuckingConfig(): TailDuckingConfig {
   return { ...tailDuckingConfig };
 }
 
+let chimeVolumePercent = 20; // Default 20% dari level awal (dikecilkan 80% agar seimbang dgn announce -23 LUFS)
+
+export function setChimeVolumePercent(percent: number): number {
+  if (typeof percent === 'number' && Number.isFinite(percent)) {
+    chimeVolumePercent = Math.max(5, Math.min(100, Math.round(percent)));
+  }
+  return chimeVolumePercent;
+}
+
+export function getChimeVolumePercent(): number {
+  return chimeVolumePercent;
+}
+
+export type AudioDuckingCategory = 'pre_open' | 'gate_open' | 'closing';
+
+export interface AudioSegmentDuckingRule {
+  id: string;
+  category: AudioDuckingCategory;
+  audioKey?: string;    // optional: targets 1 specific file
+  audioKeys?: string[]; // optional: targets multiple selected files
+  fileName?: string;
+  label?: string;
+  startSec: number;      // detik mulai redaman (>= 0)
+  endSec: number;        // detik selesai redaman (> startSec)
+  volumePercent: number; // 5 - 100 (% dari volume normal)
+  enabled: boolean;
+}
+
+let segmentDuckingRules: AudioSegmentDuckingRule[] = [];
+
+export function setSegmentDuckingRules(rules: AudioSegmentDuckingRule[]): AudioSegmentDuckingRule[] {
+  if (!Array.isArray(rules)) {
+    segmentDuckingRules = [];
+    return [];
+  }
+  segmentDuckingRules = rules
+    .filter(
+      (r) =>
+        r &&
+        (r.category === 'pre_open' || r.category === 'gate_open' || r.category === 'closing') &&
+        typeof r.startSec === 'number' &&
+        typeof r.endSec === 'number' &&
+        Number.isFinite(r.startSec) &&
+        Number.isFinite(r.endSec) &&
+        r.endSec > r.startSec
+    )
+    .map((r) => {
+      const rawKeys: string[] = Array.isArray(r.audioKeys)
+        ? Array.from(
+            new Set(
+              r.audioKeys
+                .filter((k) => typeof k === 'string' && k.trim() !== '')
+                .map((k) => k.trim())
+            )
+          )
+        : [];
+      const singleKey =
+        rawKeys.length === 1
+          ? rawKeys[0]
+          : rawKeys.length === 0 && typeof r.audioKey === 'string' && r.audioKey.trim()
+          ? r.audioKey.trim()
+          : undefined;
+      const multiKeys = rawKeys.length > 1 ? rawKeys : undefined;
+
+      return {
+        id: String(
+          r.id ||
+            `${r.category}_${singleKey || (multiKeys ? `multi${multiKeys.length}` : 'all')}_${r.startSec}_${r.endSec}`
+        ),
+        category: r.category,
+        ...(singleKey ? { audioKey: singleKey } : {}),
+        ...(multiKeys ? { audioKeys: multiKeys } : {}),
+        ...(singleKey && typeof r.fileName === 'string' && r.fileName.trim()
+          ? { fileName: r.fileName.trim() }
+          : {}),
+        label: typeof r.label === 'string' ? r.label : undefined,
+        startSec: Math.max(0, Number(r.startSec.toFixed(2))),
+        endSec: Math.max(0.1, Number(r.endSec.toFixed(2))),
+        volumePercent: Math.max(5, Math.min(100, Math.round(Number(r.volumePercent) || 50))),
+        enabled: r.enabled !== false,
+      };
+    });
+  return [...segmentDuckingRules];
+}
+
+export function getSegmentDuckingRules(): AudioSegmentDuckingRule[] {
+  return [...segmentDuckingRules];
+}
+
+const blobUrlToAudioKey = new Map<string, string>();
+
+export function extractAudioKeyFromUrl(url?: string | null): string | null {
+  if (!url || typeof url !== 'string') return null;
+  const trimmed = url.trim();
+  if (!trimmed) return null;
+  const mapped = blobUrlToAudioKey.get(trimmed);
+  if (mapped) return mapped;
+  const match = trimmed.match(/\/api\/audio\/stream\/([^/?#]+)/);
+  if (match && match[1]) {
+    try {
+      return decodeURIComponent(match[1]);
+    } catch {
+      return match[1];
+    }
+  }
+  return null;
+}
+
+export function inferAudioCategoryFromKey(audioKey?: string | null): AudioDuckingCategory | null {
+  if (!audioKey || typeof audioKey !== 'string') return null;
+  const k = audioKey.trim().toLowerCase();
+  if (!k) return null;
+  if (k.includes('pre_open')) return 'pre_open';
+  if (k.includes('gate_open')) return 'gate_open';
+  if (k.includes('closing') || k.includes('_custom_') || k.includes('close_gate')) return 'closing';
+  if (k.startsWith('feeder-')) return 'closing';
+  return null;
+}
+
+function doesSegmentRuleMatchAudio(
+  rule: AudioSegmentDuckingRule,
+  audioKey: string | null,
+  audioCategory: AudioDuckingCategory | null
+): boolean {
+  if (!rule.enabled || rule.volumePercent >= 100) return false;
+  if (Array.isArray(rule.audioKeys) && rule.audioKeys.length > 0) {
+    return Boolean(audioKey && rule.audioKeys.includes(audioKey.trim()));
+  }
+  if (rule.audioKey && rule.audioKey.trim() !== '') {
+    return Boolean(audioKey && rule.audioKey.trim() === audioKey.trim());
+  }
+  return Boolean(audioCategory && rule.category === audioCategory);
+}
+
+/**
+ * Computes effective volume percent (5..100) at a given timestamp `t` (seconds) for an audio file,
+ * combining universal tail ducking (last N seconds) with any enabled category-wide or file-specific segment ducking rules.
+ * When multiple rules overlap, the strongest attenuation (lowest percent) safely wins.
+ */
+function computeEffectiveDuckPercentAt(
+  currentTimeSec: number,
+  durationSec: number,
+  audioKey: string | null
+): number {
+  let effectivePercent = 100;
+
+  // 1. Universal tail ducking (misal 7 detik terakhir, berlaku untuk semua kategori)
+  const cfg = tailDuckingConfig;
+  if (
+    cfg.enabled &&
+    cfg.tailPercent < 100 &&
+    Number.isFinite(durationSec) &&
+    durationSec >= Math.max(8, cfg.tailSeconds + 3) &&
+    currentTimeSec >= durationSec - cfg.tailSeconds
+  ) {
+    effectivePercent = Math.min(effectivePercent, cfg.tailPercent);
+  }
+
+  // 2. Category-wide & optional per-file multi-segment ducking rules (with 60ms entry lookahead)
+  const audioCategory = inferAudioCategoryFromKey(audioKey);
+  if ((audioCategory || audioKey) && segmentDuckingRules.length > 0) {
+    for (let i = 0; i < segmentDuckingRules.length; i++) {
+      const rule = segmentDuckingRules[i];
+      if (!doesSegmentRuleMatchAudio(rule, audioKey, audioCategory)) continue;
+      if (currentTimeSec >= rule.startSec - 0.06 && currentTimeSec <= rule.endSec) {
+        effectivePercent = Math.min(effectivePercent, rule.volumePercent);
+      }
+    }
+  }
+
+  return effectivePercent;
+}
+
 export interface AudioMeterReading {
   isActive: boolean;
   rmsDbfs: number;
@@ -306,17 +479,19 @@ function shouldUseAnonymousCors(url?: string): boolean {
 }
 
 /**
- * Smoothly attenuates the last `tailSeconds` (the "Kami siap melayani sepenuh hati" closing phrase)
- * so it matches the main announcement loudness without sudden speaker spikes.
+ * Smoothly attenuates audio according to:
+ * 1. Universal tail ducking (last `tailSeconds`, e.g. 7s closing phrase)
+ * 2. Per-file multi-segment ducking rules (`segmentDuckingRules` matched by `audioKey`)
  */
 export function attachTailVolumeDucking(
   audio: HTMLAudioElement,
   baseVolume: number,
   gainNode?: GainNode,
-  ctx?: AudioContext
+  ctx?: AudioContext,
+  explicitAudioKey?: string | null
 ): () => void {
   const safeBase = Math.max(0, Math.min(1, baseVolume));
-  let isDucking = false;
+  let lastAppliedPercent = 100;
   let rampTimer: ReturnType<typeof setInterval> | null = null;
   let pollTimer: ReturnType<typeof setInterval> | null = null;
   let disposed = false;
@@ -336,7 +511,7 @@ export function attachTailVolumeDucking(
         if (immediate) {
           gainNode.gain.setValueAtTime(clampedTarget, ctx.currentTime);
         } else {
-          gainNode.gain.setTargetAtTime(clampedTarget, ctx.currentTime, 0.025);
+          gainNode.gain.setTargetAtTime(clampedTarget, ctx.currentTime, 0.022);
         }
         return;
       } catch {
@@ -364,34 +539,27 @@ export function attachTailVolumeDucking(
       if (step >= steps) {
         stopRamp();
       }
-    }, 18);
+    }, 15);
   };
 
-  const evaluatePosition = () => {
+  const evaluatePosition = (immediate = false) => {
     if (disposed) return;
-    const cfg = tailDuckingConfig;
-    const dur = audio.duration;
-    const canDuck =
-      cfg.enabled &&
-      cfg.tailPercent < 100 &&
-      Number.isFinite(dur) &&
-      dur >= Math.max(8, cfg.tailSeconds + 3);
+    const resolvedKey = explicitAudioKey || extractAudioKeyFromUrl(audio.src);
+    const targetPercent = computeEffectiveDuckPercentAt(audio.currentTime, audio.duration, resolvedKey);
 
-    const inTailWindow = canDuck && audio.currentTime >= dur - cfg.tailSeconds;
-
-    if (inTailWindow && !isDucking) {
-      isDucking = true;
-      applyVolumeSmooth(safeBase * (cfg.tailPercent / 100));
-    } else if (!inTailWindow && isDucking) {
-      isDucking = false;
-      applyVolumeSmooth(safeBase);
+    if (targetPercent !== lastAppliedPercent || immediate) {
+      lastAppliedPercent = targetPercent;
+      applyVolumeSmooth(safeBase * (targetPercent / 100), immediate);
     }
   };
 
+  const onPositionEvent = () => evaluatePosition(false);
+  const onSeeked = () => evaluatePosition(true);
+
   const onPlay = () => {
-    evaluatePosition();
+    evaluatePosition(true);
     if (pollTimer === null) {
-      pollTimer = setInterval(evaluatePosition, 60);
+      pollTimer = setInterval(() => evaluatePosition(false), 45);
     }
   };
 
@@ -401,13 +569,13 @@ export function attachTailVolumeDucking(
       pollTimer = null;
     }
     if (audio.ended || audio.currentTime === 0) {
-      isDucking = false;
+      lastAppliedPercent = 100;
       applyVolumeSmooth(safeBase, true);
     }
   };
 
-  audio.addEventListener('timeupdate', evaluatePosition);
-  audio.addEventListener('seeked', evaluatePosition);
+  audio.addEventListener('timeupdate', onPositionEvent);
+  audio.addEventListener('seeked', onSeeked);
   audio.addEventListener('play', onPlay);
   audio.addEventListener('playing', onPlay);
   audio.addEventListener('pause', onPauseOrEnded);
@@ -424,8 +592,8 @@ export function attachTailVolumeDucking(
       clearInterval(pollTimer);
       pollTimer = null;
     }
-    audio.removeEventListener('timeupdate', evaluatePosition);
-    audio.removeEventListener('seeked', evaluatePosition);
+    audio.removeEventListener('timeupdate', onPositionEvent);
+    audio.removeEventListener('seeked', onSeeked);
     audio.removeEventListener('play', onPlay);
     audio.removeEventListener('playing', onPlay);
     audio.removeEventListener('pause', onPauseOrEnded);
@@ -442,13 +610,17 @@ export function connectAudioElementToMeter(
   audio: HTMLAudioElement,
   volume = 0.85,
   label = 'Audio MP3',
-  targetUrl?: string
+  targetUrl?: string,
+  explicitAudioKey?: string | null
 ): () => void {
   const cleanupRateLock = enforceExactPlaybackSpeed(audio);
   const safeVol = Math.max(0, Math.min(1, volume));
+  const resolvedKey =
+    explicitAudioKey || extractAudioKeyFromUrl(targetUrl) || extractAudioKeyFromUrl(audio.src);
+
   if (meterSubscribers.size === 0) {
     audio.volume = safeVol;
-    const cleanupDucking = attachTailVolumeDucking(audio, safeVol);
+    const cleanupDucking = attachTailVolumeDucking(audio, safeVol, undefined, undefined, resolvedKey);
     let cleanedNative = false;
     const cleanupNative = () => {
       if (cleanedNative) return;
@@ -483,7 +655,7 @@ export function connectAudioElementToMeter(
     gainNode.connect(analyser);
     gainNode.connect(ctx.destination);
 
-    const cleanupDucking = attachTailVolumeDucking(audio, safeVol, gainNode, ctx);
+    const cleanupDucking = attachTailVolumeDucking(audio, safeVol, gainNode, ctx, resolvedKey);
     const endSession = beginMeterSession('mp3', label);
     let cleaned = false;
     const cleanup = () => {
@@ -505,7 +677,7 @@ export function connectAudioElementToMeter(
     return cleanup;
   } catch {
     audio.volume = safeVol;
-    const cleanupDucking = attachTailVolumeDucking(audio, safeVol);
+    const cleanupDucking = attachTailVolumeDucking(audio, safeVol, undefined, undefined, resolvedKey);
     return () => {
       cleanupRateLock();
       cleanupDucking();
@@ -751,8 +923,9 @@ async function playSynthesizedStationChime(
         const now = ctx.currentTime + 0.02;
         const safetyDest = getMasterSafetyNode(ctx);
 
+        const chimeScale = Math.max(0.05, Math.min(1, chimeVolumePercent / 100));
         const masterGain = ctx.createGain();
-        masterGain.gain.setValueAtTime(safeVol * 0.62, now);
+        masterGain.gain.setValueAtTime(safeVol * 0.62 * chimeScale, now);
         masterGain.connect(safetyDest);
         createdNodes.push(masterGain);
 
@@ -1009,9 +1182,21 @@ export function speakStationAnnouncement(
   });
 }
 
-const MAX_PREFETCHED_BLOBS = 10;
+const MAX_PREFETCHED_BLOBS = 24;
+const pinnedBlobCache = new Map<string, string>();
 const prefetchedBlobCache = new Map<string, string>();
 const prefetchedBlobInflight = new Map<string, Promise<string | null>>();
+
+function isPinnedAudioUrl(url: string): boolean {
+  return url.includes('universal_pre_open');
+}
+
+export function isAudioUrlWarmed(audioUrl?: string | null): boolean {
+  if (!audioUrl || typeof audioUrl !== 'string') return false;
+  const trimmed = audioUrl.trim();
+  if (!trimmed || trimmed.startsWith('data:') || trimmed.startsWith('blob:')) return true;
+  return pinnedBlobCache.has(trimmed) || prefetchedBlobCache.has(trimmed);
+}
 
 /**
  * Pre-fetches a stream audio URL into browser memory (Blob URL) in the background
@@ -1024,6 +1209,11 @@ export function warmAudioUrl(audioUrl?: string | null): Promise<string | null> {
   const trimmed = audioUrl.trim();
   if (!trimmed || trimmed.startsWith('data:') || trimmed.startsWith('blob:')) {
     return Promise.resolve(trimmed || null);
+  }
+
+  const pinned = pinnedBlobCache.get(trimmed);
+  if (pinned) {
+    return Promise.resolve(pinned);
   }
 
   const existing = prefetchedBlobCache.get(trimmed);
@@ -1047,12 +1237,33 @@ export function warmAudioUrl(audioUrl?: string | null): Promise<string | null> {
       if (!blob || blob.size === 0) return null;
       const blobUrl = URL.createObjectURL(blob);
 
+      const streamKey = extractAudioKeyFromUrl(trimmed);
+      if (streamKey) {
+        blobUrlToAudioKey.set(blobUrl, streamKey);
+      }
+
+      if (isPinnedAudioUrl(trimmed)) {
+        // Keep universal boarding audio permanently in RAM so it is never evicted
+        const prevPinned = pinnedBlobCache.get(trimmed);
+        if (prevPinned && prevPinned !== blobUrl) {
+          blobUrlToAudioKey.delete(prevPinned);
+          try {
+            URL.revokeObjectURL(prevPinned);
+          } catch {
+            // ignore
+          }
+        }
+        pinnedBlobCache.set(trimmed, blobUrl);
+        return blobUrl;
+      }
+
       while (prefetchedBlobCache.size >= MAX_PREFETCHED_BLOBS) {
         const oldestKey = prefetchedBlobCache.keys().next().value;
         if (!oldestKey) break;
         const oldestUrl = prefetchedBlobCache.get(oldestKey);
         prefetchedBlobCache.delete(oldestKey);
         if (oldestUrl) {
+          blobUrlToAudioKey.delete(oldestUrl);
           try {
             URL.revokeObjectURL(oldestUrl);
           } catch {
@@ -1079,6 +1290,9 @@ export async function resolvePlayableAudioSrc(audioUrl: string): Promise<string>
     return trimmed;
   }
 
+  const pinned = pinnedBlobCache.get(trimmed);
+  if (pinned) return pinned;
+
   const cached = prefetchedBlobCache.get(trimmed);
   if (cached) {
     prefetchedBlobCache.delete(trimmed);
@@ -1086,11 +1300,11 @@ export async function resolvePlayableAudioSrc(audioUrl: string): Promise<string>
     return cached;
   }
 
-  // Always fetch complete MP3 into a local RAM Blob URL first so HTTP Range chunk streaming never glitches timing
+  // Wait briefly for full RAM Blob preload; fall back to direct HTTP streaming after 2.2s so slow Wi-Fi never stalls 8s
   const loader = prefetchedBlobInflight.get(trimmed) || warmAudioUrl(trimmed);
   const resolved = await Promise.race<string | null>([
     loader,
-    new Promise<null>((r) => setTimeout(() => r(null), 8000)),
+    new Promise<null>((r) => setTimeout(() => r(null), 2200)),
   ]);
   if (resolved) return resolved;
 
@@ -1110,6 +1324,7 @@ export async function playCustomAudio(audioUrl: string, volume = 0.8): Promise<b
   const myPlayToken = ++activePlayToken;
   unlockAudio();
 
+  const audioKey = extractAudioKeyFromUrl(audioUrl.trim());
   const playableSrc = await resolvePlayableAudioSrc(audioUrl.trim());
   if (myPlayToken !== activePlayToken) {
     return false;
@@ -1139,7 +1354,7 @@ export async function playCustomAudio(audioUrl: string, volume = 0.8): Promise<b
         return;
       }
       fallbackStarted = true;
-      const webAudioSuccess = await playCustomAudioViaWebAudio(playableSrc, volume, myPlayToken);
+      const webAudioSuccess = await playCustomAudioViaWebAudio(playableSrc, volume, myPlayToken, audioKey);
       finish(webAudioSuccess);
     };
 
@@ -1149,7 +1364,7 @@ export async function playCustomAudio(audioUrl: string, volume = 0.8): Promise<b
       const displayLabel = audioUrl.startsWith('data:')
         ? 'Audio MP3 Terunggah'
         : decodeURIComponent(audioUrl.split('/').pop()?.split('?')[0] || 'Audio MP3');
-      const detachMeter = connectAudioElementToMeter(audio, volume, displayLabel, playableSrc);
+      const detachMeter = connectAudioElementToMeter(audio, volume, displayLabel, playableSrc, audioKey);
       activeAudioMeterCleanup = detachMeter;
       activeAudioElement = audio;
 
@@ -1214,7 +1429,8 @@ export async function playCustomAudio(audioUrl: string, volume = 0.8): Promise<b
 async function playCustomAudioViaWebAudio(
   audioUrl: string,
   volume = 0.8,
-  expectedToken?: number
+  expectedToken?: number,
+  explicitAudioKey?: string | null
 ): Promise<boolean> {
   try {
     if (expectedToken !== undefined && expectedToken !== activePlayToken) {
@@ -1256,20 +1472,45 @@ async function playCustomAudioViaWebAudio(
         const source = ctx.createBufferSource();
         const gainNode = ctx.createGain();
         const safeVol = Math.max(0, Math.min(1, volume));
+        const dur = audioBuffer.duration;
+        const resolvedKey = explicitAudioKey || extractAudioKeyFromUrl(audioUrl);
+        const startCtxTime = ctx.currentTime;
 
-        gainNode.gain.setValueAtTime(safeVol, ctx.currentTime);
-        const duckCfg = tailDuckingConfig;
-        if (
-          duckCfg.enabled &&
-          duckCfg.tailPercent < 100 &&
-          Number.isFinite(audioBuffer.duration) &&
-          audioBuffer.duration >= Math.max(8, duckCfg.tailSeconds + 3)
-        ) {
-          const duckOffset = Math.max(0.5, audioBuffer.duration - duckCfg.tailSeconds);
-          const duckAt = ctx.currentTime + duckOffset;
-          const duckTarget = Math.max(0, Math.min(1, safeVol * (duckCfg.tailPercent / 100)));
-          gainNode.gain.setValueAtTime(safeVol, Math.max(ctx.currentTime, duckAt - 0.01));
-          gainNode.gain.linearRampToValueAtTime(duckTarget, duckAt + 0.07);
+        // Build exact piecewise gain envelope combining universal tail ducking + per-file segment rules
+        const breakpoints = new Set<number>([0]);
+        if (Number.isFinite(dur) && dur > 0) {
+          const duckCfg = tailDuckingConfig;
+          if (duckCfg.enabled && duckCfg.tailPercent < 100 && dur >= Math.max(8, duckCfg.tailSeconds + 3)) {
+            breakpoints.add(Math.max(0, dur - duckCfg.tailSeconds));
+          }
+          const audioCategory = inferAudioCategoryFromKey(resolvedKey);
+          if ((audioCategory || resolvedKey) && segmentDuckingRules.length > 0) {
+            for (const rule of segmentDuckingRules) {
+              if (!doesSegmentRuleMatchAudio(rule, resolvedKey, audioCategory)) continue;
+              if (rule.startSec < dur) {
+                breakpoints.add(Math.max(0, rule.startSec));
+                breakpoints.add(Math.min(dur, rule.endSec));
+              }
+            }
+          }
+        }
+
+        const sortedPoints = Array.from(breakpoints).sort((a, b) => a - b);
+        const initialPct = computeEffectiveDuckPercentAt(0, dur, resolvedKey);
+        let prevGain = Math.max(0, Math.min(1, safeVol * (initialPct / 100)));
+        gainNode.gain.setValueAtTime(prevGain, startCtxTime);
+
+        for (let i = 1; i < sortedPoints.length; i++) {
+          const pt = sortedPoints[i];
+          const nextPct = computeEffectiveDuckPercentAt(pt + 0.005, dur, resolvedKey);
+          const nextGain = Math.max(0, Math.min(1, safeVol * (nextPct / 100)));
+          if (Math.abs(nextGain - prevGain) > 0.001) {
+            const rampStart = Math.max(startCtxTime, startCtxTime + pt - 0.03);
+            const rampEnd = Math.max(rampStart + 0.04, startCtxTime + pt + 0.03);
+            gainNode.gain.setValueAtTime(prevGain, rampStart);
+            gainNode.gain.linearRampToValueAtTime(nextGain, rampEnd);
+            prevGain = nextGain;
+          }
         }
 
         source.buffer = audioBuffer;
@@ -1673,6 +1914,7 @@ export interface ManualScheduleAudioOptions {
   preferUploadedAudio?: boolean;
   specificAudioUrl?: string;
   specificAudioEnUrl?: string;
+  includeChime?: boolean;
   onPhaseChange?: (phase: ManualAudioPhase) => void;
 }
 
@@ -1690,6 +1932,7 @@ export async function triggerManualScheduleAnnouncement(
 ): Promise<boolean> {
   const volume = options?.volume ?? 0.85;
   const announcementType = options?.announcementType ?? 'auto';
+  const includeChime = options?.includeChime !== false;
   const onPhaseChange = options?.onPhaseChange;
 
   // Batalkan audio sebelumnya dan siapkan cancel token baru
@@ -1733,19 +1976,21 @@ export async function triggerManualScheduleAnnouncement(
     // ----------------------------------------------------
     // TAHAP 1: BELL CHIME STASIUN PEMBUKA
     // ----------------------------------------------------
-    onPhaseChange?.('chime_start');
-    await playStationChime(volume);
+    if (includeChime) {
+      onPhaseChange?.('chime_start');
+      await playStationChime(volume);
 
-    if (isCancelled()) {
-      onPhaseChange?.('idle');
-      return false;
-    }
+      if (isCancelled()) {
+        onPhaseChange?.('idle');
+        return false;
+      }
 
-    // Jeda alami setelah bell sebelum suara diumumkan (400ms)
-    await new Promise((r) => setTimeout(r, 400));
-    if (isCancelled()) {
-      onPhaseChange?.('idle');
-      return false;
+      // Jeda alami setelah bell sebelum suara diumumkan (400ms)
+      await new Promise((r) => setTimeout(r, 400));
+      if (isCancelled()) {
+        onPhaseChange?.('idle');
+        return false;
+      }
     }
 
     // ----------------------------------------------------
@@ -1791,18 +2036,20 @@ export async function triggerManualScheduleAnnouncement(
       return false;
     }
 
-    // Jeda alami setelah suara selesai sebelum bell penutup (400ms)
-    await new Promise((r) => setTimeout(r, 400));
-    if (isCancelled()) {
-      onPhaseChange?.('idle');
-      return false;
-    }
+    if (includeChime) {
+      // Jeda alami setelah suara selesai sebelum bell penutup (400ms)
+      await new Promise((r) => setTimeout(r, 400));
+      if (isCancelled()) {
+        onPhaseChange?.('idle');
+        return false;
+      }
 
-    // ----------------------------------------------------
-    // TAHAP 4: BELL CHIME STASIUN PENUTUP
-    // ----------------------------------------------------
-    onPhaseChange?.('chime_end');
-    await playStationClosingChime(volume);
+      // ----------------------------------------------------
+      // TAHAP 4: BELL CHIME STASIUN PENUTUP
+      // ----------------------------------------------------
+      onPhaseChange?.('chime_end');
+      await playStationClosingChime(volume);
+    }
 
     onPhaseChange?.('idle');
     return true;

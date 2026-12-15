@@ -12,6 +12,8 @@ import {
   getOrFetchAudioUrl,
   subscribeAppSettings,
   updateAppSetting,
+  ensureAppSettingsLoaded,
+  hasLoadedAppSettingsFromDb,
   AppSettings,
 } from './services/scheduleService';
 import {
@@ -24,10 +26,25 @@ import {
   triggerGateOpenedAlert,
   triggerApproachingDeadlineAlert,
   triggerCustomMp3Alert,
+  triggerManualScheduleAnnouncement,
+  playCustomAudio,
+  stopCurrentAlertAudio,
+  cancelManualAnnouncement,
   unlockAudio,
   warmAudioUrl,
+  isAudioUrlWarmed,
   setTailDuckingConfig,
+  setChimeVolumePercent,
+  setSegmentDuckingRules,
 } from './utils/audioAlert';
+import {
+  subscribeBroadcastStream,
+  startPrecisionClockTicker,
+  getSyncedNowDate,
+  syncServerClock,
+  BroadcastCommand,
+  BroadcastPresenceSummary,
+} from './services/broadcastService';
 import { ScheduleTable } from './components/ScheduleTable';
 import { GateAnimationPayload } from './components/GateRowAnimationOverlay';
 import { AdminScheduleDashboard } from './components/AdminScheduleDashboard';
@@ -51,6 +68,8 @@ export interface StationStaffUser {
   uid: string;
   email?: string | null;
   displayName?: string | null;
+  soundAccountId?: string;
+  soundAccountHardware?: string;
   isAnonymous?: boolean;
   isStaffPin?: boolean;
 }
@@ -203,15 +222,16 @@ export default function App() {
   const [currentTime, setCurrentTime] = useState<Date>(new Date());
   const [isSimulated, setIsSimulated] = useState<boolean>(false);
 
-  // Audio configuration
+  // Audio configuration (conservative 0.35 fallback until MongoDB pids_config syncs)
   const [soundEnabled, setSoundEnabled] = useState<boolean>(true);
-  const [volume, setVolume] = useState<number>(0.8);
+  const [volume, setVolume] = useState<number>(0.35);
+  const [isSettingsLoaded, setIsSettingsLoaded] = useState<boolean>(() => hasLoadedAppSettingsFromDb());
   const [activeToastAlert, setActiveToastAlert] = useState<ActiveAlertInfo | null>(null);
 
   // Active gate animation (KAI train sweep, row color pulse & letter wave overlay, 8s)
   const [activeGateAnimation, setActiveGateAnimation] = useState<GateAnimationPayload | null>(null);
 
-  // Gate animation toggle (Controlled centrally from /admin, synchronized via Firestore across ALL PIDS screens. Default: OFF)
+  // Gate animation toggle (Controlled centrally from /admin, synchronized via MongoDB across ALL PIDS screens. Default: OFF)
   const [gateAnimationEnabled, setGateAnimationEnabled] = useState<boolean>(() => {
     try {
       const saved = localStorage.getItem('pids_gate_animation_enabled');
@@ -222,8 +242,16 @@ export default function App() {
   });
 
   const [appSettings, setAppSettings] = useState<AppSettings | null>(null);
+  const [broadcastPresence, setBroadcastPresence] = useState<BroadcastPresenceSummary>({
+    total: 1,
+    pidsCount: 0,
+    adminCount: 0,
+    devices: [],
+  });
+  const [isBroadcastConnected, setIsBroadcastConnected] = useState<boolean>(false);
+  const [activeBroadcastCommand, setActiveBroadcastCommand] = useState<BroadcastCommand | null>(null);
 
-  // Listen to Firestore real-time app settings so changes at /admin immediately affect ALL connected PIDS screens
+  // Listen to real-time MongoDB app settings so changes at /admin immediately affect ALL connected PIDS screens
   useEffect(() => {
     const unsub = subscribeAppSettings((settings) => {
       setAppSettings(settings);
@@ -236,6 +264,9 @@ export default function App() {
         tailPercent: typeof settings.tailDuckingPercent === 'number' ? settings.tailDuckingPercent : 10,
         tailSeconds: typeof settings.tailDuckingSeconds === 'number' ? settings.tailDuckingSeconds : 6,
       });
+      setChimeVolumePercent(typeof settings.chimeVolumePercent === 'number' ? settings.chimeVolumePercent : 20);
+      setSegmentDuckingRules(Array.isArray(settings.segmentDuckingRules) ? settings.segmentDuckingRules : []);
+      setIsSettingsLoaded(true);
       try {
         localStorage.setItem('pids_gate_animation_enabled', String(settings.gateAnimationEnabled));
       } catch (e) {
@@ -282,9 +313,59 @@ export default function App() {
   const autoAnnounceDispatchIdRef = useRef<number>(0);
   const tabInstanceIdRef = useRef<string>(`tab_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`);
 
-  // Cross-tab deduplication lock so having both '/' and '/admin' open never plays double audio
+  // Cross-tab deduplication lock so having both '/' and '/admin' open on the same laptop never plays double audio
+  const PIDS_DISPLAY_HEARTBEAT_KEY = 'feeder_pids_display_tab_alive';
+
+  useEffect(() => {
+    if (activeTab !== 'pids') return;
+    const beat = () => {
+      try {
+        localStorage.setItem(
+          PIDS_DISPLAY_HEARTBEAT_KEY,
+          JSON.stringify({ tabId: tabInstanceIdRef.current, ts: Date.now() })
+        );
+      } catch {
+        // ignore
+      }
+    };
+    beat();
+    const t = setInterval(beat, 2500);
+    const onUnload = () => {
+      try {
+        const raw = localStorage.getItem(PIDS_DISPLAY_HEARTBEAT_KEY);
+        if (raw && JSON.parse(raw)?.tabId === tabInstanceIdRef.current) {
+          localStorage.removeItem(PIDS_DISPLAY_HEARTBEAT_KEY);
+        }
+      } catch {
+        // ignore
+      }
+    };
+    window.addEventListener('beforeunload', onUnload);
+    return () => {
+      clearInterval(t);
+      window.removeEventListener('beforeunload', onUnload);
+      onUnload();
+    };
+  }, [activeTab]);
+
+  const isAnotherPidsTabAliveInBrowser = (): boolean => {
+    if (activeTab === 'pids') return false;
+    try {
+      const raw = localStorage.getItem(PIDS_DISPLAY_HEARTBEAT_KEY);
+      if (!raw) return false;
+      const parsed = JSON.parse(raw) as { tabId?: string; ts?: number };
+      return Boolean(parsed?.ts && Date.now() - parsed.ts < 6500 && parsed.tabId !== tabInstanceIdRef.current);
+    } catch {
+      return false;
+    }
+  };
+
   const claimCrossTabAutoAnnounceLock = (eventKey: string): boolean => {
     if (isSimulated) return true;
+    // If a dedicated TV PIDS ('/') tab is alive in this same browser, let '/' own auto-announce so '/admin' never steals it
+    if (isAnotherPidsTabAliveInBrowser()) {
+      return false;
+    }
     try {
       const storageKey = `feeder_pids_announce_lock_${eventKey}`;
       const now = Date.now();
@@ -323,8 +404,7 @@ export default function App() {
     return () => unsub();
   }, []);
 
-
-  // Listen to Firestore real-time schedule updates
+  // Listen to MongoDB real-time schedule updates
   useEffect(() => {
     const unsub = subscribeSchedules(
       (data) => {
@@ -341,17 +421,34 @@ export default function App() {
     return () => unsub();
   }, []);
 
-  // Timer loop: Ticks every 1 second
+  // Precision server-synced clock ticker (Web Worker backed so background tab throttling never delays announcements)
   useEffect(() => {
-    const timer = setInterval(() => {
-      if (isSimulated) {
+    if (isSimulated) {
+      const timer = setInterval(() => {
         setCurrentTime((prev) => new Date(prev.getTime() + 1000));
-      } else {
-        setCurrentTime(new Date());
-      }
-    }, 1000);
+      }, 1000);
+      return () => clearInterval(timer);
+    }
 
-    return () => clearInterval(timer);
+    void syncServerClock();
+    const resyncTimer = setInterval(() => {
+      void syncServerClock();
+    }, 60000);
+
+    let lastSecond = -1;
+    const stopTicker = startPrecisionClockTicker(() => {
+      const syncedNow = getSyncedNowDate();
+      const sec = syncedNow.getSeconds();
+      if (sec !== lastSecond) {
+        lastSecond = sec;
+        setCurrentTime(syncedNow);
+      }
+    });
+
+    return () => {
+      clearInterval(resyncTimer);
+      stopTicker();
+    };
   }, [isSimulated]);
 
   // Filter schedules that are active for the public display
@@ -397,12 +494,165 @@ export default function App() {
     return undefined;
   };
 
-  // Lookahead pre-warm: keep universal MP3 & any upcoming alert MP3s within 8 minutes cached in browser + server
-  const prewarmedUrlsRef = useRef<Set<string>>(new Set());
+  // Latest refs for stable SSE broadcast listener without reconnecting on every 1s clock tick
+  const latestBroadcastStateRef = useRef({
+    schedules,
+    computedSchedules,
+    volume,
+    soundEnabled,
+    gateAnimationEnabled,
+    appSettings,
+    activeTab,
+  });
+  latestBroadcastStateRef.current = {
+    schedules,
+    computedSchedules,
+    volume,
+    soundEnabled,
+    gateAnimationEnabled,
+    appSettings,
+    activeTab,
+  };
+
+  // Real-time Server-Sent Events subscription so any broadcast trigger from Dashboard plays simultaneously on ALL open devices
+  useEffect(() => {
+    const accountName = appSettings?.soundAccountName || 'Akun Utama (Default)';
+
+    const claimBroadcastTabLock = (commandId: string): boolean => {
+      // Prevent echo ONLY when '/' and '/admin' are both open in the SAME browser on the SAME laptop.
+      // Separate laptops/TVs each have their own localStorage, so every device plays simultaneously.
+      if (isAnotherPidsTabAliveInBrowser()) {
+        return false;
+      }
+      try {
+        const key = `feeder_pids_broadcast_lock_${commandId}`;
+        const raw = localStorage.getItem(key);
+        if (raw) {
+          const parsed = JSON.parse(raw) as { tabId?: string; ts?: number };
+          if (parsed?.ts && Date.now() - parsed.ts < 30000 && parsed.tabId !== tabInstanceIdRef.current) {
+            return false;
+          }
+        }
+        localStorage.setItem(key, JSON.stringify({ tabId: tabInstanceIdRef.current, ts: Date.now() }));
+        return true;
+      } catch {
+        return true;
+      }
+    };
+
+    const unsub = subscribeBroadcastStream({
+      clientId: tabInstanceIdRef.current,
+      role: activeTab === 'admin' ? 'admin' : 'pids',
+      accountName,
+      onPresence: (summary) => setBroadcastPresence(summary),
+      onConnectionChange: (connected) => setIsBroadcastConnected(connected),
+      onCommand: (cmd) => {
+        if (cmd.action === 'stop') {
+          cancelManualAnnouncement();
+          stopCurrentAlertAudio();
+          setActiveBroadcastCommand(null);
+          return;
+        }
+
+        if (cmd.action === 'play') {
+          setActiveBroadcastCommand(cmd);
+          const state = latestBroadcastStateRef.current;
+          if (!state.soundEnabled) return;
+          if (!claimBroadcastTabLock(cmd.commandId)) return;
+
+          const effectiveVol = state.volume;
+          const includeChime = cmd.includeChime !== false;
+          const matchedSchedule = cmd.scheduleId
+            ? state.schedules.find((s) => s.id === cmd.scheduleId)
+            : undefined;
+          const matchedComputed = cmd.scheduleId
+            ? state.computedSchedules.find((c) => c.schedule.id === cmd.scheduleId)
+            : undefined;
+
+          if (matchedComputed) {
+            const annType = cmd.announcementType || '';
+            const toastType: ActiveAlertInfo['type'] =
+              annType === 'slot_pre_open' || annType === 'gate_soon'
+                ? 'PRE_OPEN'
+                : annType === 'slot_gate_open' || annType === 'gate_opened'
+                ? 'GATE_OPENED'
+                : annType === 'slot_closing' || annType === 'last_call'
+                ? 'CLOSING_SOON'
+                : 'CUSTOM_MP3';
+
+            setActiveToastAlert({
+              train: matchedComputed,
+              type: toastType,
+              customLabel: cmd.label || 'Siaran Langsung Semua Perangkat',
+              customAudioUrl: cmd.audioUrlId,
+              customAudioEnUrl: cmd.audioUrlEn,
+            });
+
+            if (state.gateAnimationEnabled && state.activeTab === 'pids') {
+              if (toastType === 'GATE_OPENED') {
+                setActiveGateAnimation({
+                  trainNo: matchedComputed.schedule.whooshTrainNo,
+                  whooshTrainNo: matchedComputed.schedule.whooshTrainNo,
+                  feederTrainNo: matchedComputed.schedule.feederTrainNo,
+                  type: 'GATE_OPEN',
+                  id: `bcast-open-${cmd.commandId}`,
+                });
+              } else if (toastType === 'CLOSING_SOON') {
+                setActiveGateAnimation({
+                  trainNo: matchedComputed.schedule.whooshTrainNo,
+                  whooshTrainNo: matchedComputed.schedule.whooshTrainNo,
+                  feederTrainNo: matchedComputed.schedule.feederTrainNo,
+                  type: 'GATE_CLOSED',
+                  id: `bcast-close-${cmd.commandId}`,
+                });
+              }
+            }
+          }
+
+          void (async () => {
+            try {
+              if (matchedSchedule) {
+                await triggerManualScheduleAnnouncement(matchedSchedule, {
+                  volume: effectiveVol,
+                  announcementType: cmd.announcementType || 'auto',
+                  specificAudioUrl: cmd.audioUrlId,
+                  specificAudioEnUrl: cmd.audioUrlEn,
+                  includeChime,
+                  preferUploadedAudio: true,
+                });
+              } else if (cmd.audioUrlId || cmd.audioUrlEn) {
+                if (includeChime) {
+                  await triggerCustomMp3Alert(cmd.audioUrlId || '', effectiveVol, cmd.audioUrlEn);
+                } else {
+                  if (cmd.audioUrlId) {
+                    await playCustomAudio(cmd.audioUrlId, effectiveVol);
+                  }
+                  if (cmd.audioUrlEn) {
+                    await playCustomAudio(cmd.audioUrlEn, effectiveVol);
+                  }
+                }
+              }
+            } catch (err) {
+              console.warn('Broadcast playback error:', err);
+            } finally {
+              setActiveBroadcastCommand((prev) =>
+                prev && prev.commandId === cmd.commandId ? null : prev
+              );
+            }
+          })();
+        }
+      },
+    });
+
+    return () => unsub();
+  }, [activeTab, appSettings?.soundAccountName]);
+
+  // Lookahead pre-warm: keep universal MP3 pinned & upcoming alert MP3s within 15 minutes in RAM
+  // Checks actual isAudioUrlWarmed() so evicted or failed Wi-Fi prefetches automatically retry!
+  const lastWarmCheckMinRef = useRef<number>(-1);
   useEffect(() => {
     const queueWarm = (url?: string) => {
-      if (!url || prewarmedUrlsRef.current.has(url)) return;
-      prewarmedUrlsRef.current.add(url);
+      if (!url || isAudioUrlWarmed(url)) return;
       void warmAudioUrl(url);
     };
 
@@ -412,18 +662,22 @@ export default function App() {
     if (!soundEnabled || computedSchedules.length === 0) return;
 
     const currentTotalMin = currentTime.getHours() * 60 + currentTime.getMinutes();
+    if (lastWarmCheckMinRef.current === currentTotalMin && isAudioUrlWarmed(appSettings?.universalPreOpenUrl)) {
+      return;
+    }
+    lastWarmCheckMinRef.current = currentTotalMin;
 
     for (const item of computedSchedules) {
       if (item.hasDeparted) continue;
 
-      if (item.minutesUntilGateOpen >= 0 && item.minutesUntilGateOpen <= 10) {
+      if (item.minutesUntilGateOpen >= -1 && item.minutesUntilGateOpen <= 15) {
         queueWarm(item.schedule.audioPreOpenUrl);
         queueWarm(item.schedule.audioPreOpenEnUrl);
         queueWarm(item.schedule.audioGateOpenUrl);
         queueWarm(item.schedule.audioGateOpenEnUrl);
       }
 
-      if (item.minutesUntilCloseGate >= 0 && item.minutesUntilCloseGate <= 8) {
+      if (item.minutesUntilCloseGate >= -1 && item.minutesUntilCloseGate <= 12) {
         queueWarm(item.schedule.audioClosingUrl || item.schedule.audioUrl);
         queueWarm(item.schedule.audioClosingEnUrl || item.schedule.audioEnUrl);
       }
@@ -433,7 +687,7 @@ export default function App() {
           if (ca.enabled === false) continue;
           const { triggerMinutes } = getCustomAlertTriggerTime(item.effectiveDepartureTime, ca);
           const diffMin = triggerMinutes - currentTotalMin;
-          if (diffMin >= -1 && diffMin <= 8) {
+          if (diffMin >= -1 && diffMin <= 12) {
             queueWarm(ca.audioUrl);
             queueWarm(ca.audioEnUrl);
           }
@@ -442,14 +696,15 @@ export default function App() {
     }
   }, [computedSchedules, currentTime, soundEnabled, appSettings?.universalPreOpenUrl, appSettings?.universalPreOpenEnUrl]);
 
-  // Check for multi-stage audio alerts:
+  // Check for multi-stage audio alerts (ZERO blocking MongoDB queries at trigger time!):
   // 1. 2 Menit Sebelum Gate In Dibuka (PRE_OPEN)
   // 2. Saat Gate In Resmi Dibuka (GATE_OPENED)
   // 3. Mendekati Batas Akhir Tutup Gate (CLOSING_SOON)
-  // 4. Konfigurasi Waktu Pemicu MP3 Kustom (CUSTOM_MP3, misal 5 menit sebelum keberangkatan)
+  // 4. Konfigurasi Waktu Pemicu MP3 Kustom (CUSTOM_MP3, misal 2 menit sebelum close gate)
   useEffect(() => {
-    // Wait until real schedules from MongoDB have loaded (avoid firing premature fallback alerts on INITIAL_SCHEDULES)
-    if (!isDbConnected) return;
+    // Wait until BOTH schedules and pids_config (volume, chime, tail ducking) from MongoDB have loaded
+    // so a newly opened laptop/TV can never blast audio with an unsynced fallback volume.
+    if (!isDbConnected || !isSettingsLoaded) return;
 
     computedSchedules.forEach((item) => {
       // Phase 1: Voice announcement saat 2 menit akan dibuka
@@ -461,36 +716,40 @@ export default function App() {
 
           if (soundEnabled && claimCrossTabAutoAnnounceLock(preOpenKey)) {
             const dispatchId = ++autoAnnounceDispatchIdRef.current;
-            Promise.all([
-              getOrFetchAudioUrl(item.schedule, 'pre_open', 'id'),
-              getOrFetchAudioUrl(item.schedule, 'pre_open', 'en'),
-            ]).then(([audioUrlId, audioUrlEn]) => {
+            const urlToPlayId =
+              resolveScheduleAudioUrl(item.schedule, 'PRE_OPEN', 'id') ||
+              appSettings?.universalPreOpenUrl ||
+              undefined;
+            const urlToPlayEn =
+              resolveScheduleAudioUrl(item.schedule, 'PRE_OPEN', 'en') ||
+              appSettings?.universalPreOpenEnUrl ||
+              undefined;
+
+            const startPreOpen = (finalId?: string, finalEn?: string) => {
               if (dispatchId !== autoAnnounceDispatchIdRef.current) return;
-              const urlToPlayId =
-                audioUrlId ||
-                resolveScheduleAudioUrl(item.schedule, 'PRE_OPEN', 'id') ||
-                appSettings?.universalPreOpenUrl ||
-                undefined;
-              const urlToPlayEn =
-                audioUrlEn ||
-                resolveScheduleAudioUrl(item.schedule, 'PRE_OPEN', 'en') ||
-                appSettings?.universalPreOpenEnUrl ||
-                undefined;
               triggerGateOpeningSoonAlert(
                 item.schedule.feederTrainNo,
                 item.checkingStartTime,
                 item.departureTime,
                 volume,
-                urlToPlayId,
-                urlToPlayEn
+                finalId,
+                finalEn
               );
               setActiveToastAlert({
                 train: item,
                 type: 'PRE_OPEN',
-                customAudioUrl: urlToPlayId,
-                customAudioEnUrl: urlToPlayEn,
+                customAudioUrl: finalId,
+                customAudioEnUrl: finalEn,
               });
-            });
+            };
+
+            if (urlToPlayId || urlToPlayEn) {
+              startPreOpen(urlToPlayId, urlToPlayEn);
+            } else {
+              void getOrFetchAudioUrl(item.schedule, 'pre_open', 'id').then((fetchedId) => {
+                startPreOpen(fetchedId || undefined, undefined);
+              });
+            }
           }
         }
       }
@@ -515,27 +774,33 @@ export default function App() {
 
           if (soundEnabled && claimCrossTabAutoAnnounceLock(gateOpenedKey)) {
             const dispatchId = ++autoAnnounceDispatchIdRef.current;
-            Promise.all([
-              getOrFetchAudioUrl(item.schedule, 'gate_open', 'id'),
-              getOrFetchAudioUrl(item.schedule, 'gate_open', 'en'),
-            ]).then(([audioUrlId, audioUrlEn]) => {
+            const urlToPlayId = resolveScheduleAudioUrl(item.schedule, 'GATE_OPENED', 'id');
+            const urlToPlayEn = resolveScheduleAudioUrl(item.schedule, 'GATE_OPENED', 'en');
+
+            const startGateOpen = (finalId?: string, finalEn?: string) => {
               if (dispatchId !== autoAnnounceDispatchIdRef.current) return;
-              const urlToPlayId = audioUrlId || resolveScheduleAudioUrl(item.schedule, 'GATE_OPENED', 'id');
-              const urlToPlayEn = audioUrlEn || resolveScheduleAudioUrl(item.schedule, 'GATE_OPENED', 'en');
               triggerGateOpenedAlert(
                 item.schedule.feederTrainNo,
                 item.departureTime,
                 volume,
-                urlToPlayId,
-                urlToPlayEn
+                finalId,
+                finalEn
               );
               setActiveToastAlert({
                 train: item,
                 type: 'GATE_OPENED',
-                customAudioUrl: urlToPlayId,
-                customAudioEnUrl: urlToPlayEn,
+                customAudioUrl: finalId,
+                customAudioEnUrl: finalEn,
               });
-            });
+            };
+
+            if (urlToPlayId || urlToPlayEn) {
+              startGateOpen(urlToPlayId, urlToPlayEn);
+            } else {
+              void getOrFetchAudioUrl(item.schedule, 'gate_open', 'id').then((fetchedId) => {
+                startGateOpen(fetchedId || undefined, undefined);
+              });
+            }
           }
         }
       }
@@ -560,28 +825,34 @@ export default function App() {
 
           if (soundEnabled && claimCrossTabAutoAnnounceLock(closingKey)) {
             const dispatchId = ++autoAnnounceDispatchIdRef.current;
-            Promise.all([
-              getOrFetchAudioUrl(item.schedule, 'closing', 'id'),
-              getOrFetchAudioUrl(item.schedule, 'closing', 'en'),
-            ]).then(([audioUrlId, audioUrlEn]) => {
+            const urlToPlayId = resolveScheduleAudioUrl(item.schedule, 'CLOSING_SOON', 'id');
+            const urlToPlayEn = resolveScheduleAudioUrl(item.schedule, 'CLOSING_SOON', 'en');
+
+            const startClosing = (finalId?: string, finalEn?: string) => {
               if (dispatchId !== autoAnnounceDispatchIdRef.current) return;
-              const urlToPlayId = audioUrlId || resolveScheduleAudioUrl(item.schedule, 'CLOSING_SOON', 'id');
-              const urlToPlayEn = audioUrlEn || resolveScheduleAudioUrl(item.schedule, 'CLOSING_SOON', 'en');
               triggerApproachingDeadlineAlert(
                 item.schedule.feederTrainNo,
                 item.departureTime,
                 item.minutesUntilCloseGate,
                 volume,
-                urlToPlayId,
-                urlToPlayEn
+                finalId,
+                finalEn
               );
               setActiveToastAlert({
                 train: item,
                 type: 'CLOSING_SOON',
-                customAudioUrl: urlToPlayId,
-                customAudioEnUrl: urlToPlayEn,
+                customAudioUrl: finalId,
+                customAudioEnUrl: finalEn,
               });
-            });
+            };
+
+            if (urlToPlayId || urlToPlayEn) {
+              startClosing(urlToPlayId, urlToPlayEn);
+            } else {
+              void getOrFetchAudioUrl(item.schedule, 'closing', 'id').then((fetchedId) => {
+                startClosing(fetchedId || undefined, undefined);
+              });
+            }
           }
         }
       }
@@ -603,7 +874,7 @@ export default function App() {
         }
       }
 
-      // Phase 4: Konfigurasi Waktu MP3 Baru (Pemicu Kustom, misal: 5 Menit Sebelum Keberangkatan)
+      // Phase 4: Konfigurasi Waktu MP3 Baru (Pemicu Kustom, misal: 2 Menit Sebelum Close Gate)
       if (item.schedule.customAudioAlerts && item.schedule.customAudioAlerts.length > 0) {
         item.schedule.customAudioAlerts.forEach((customAlert) => {
           if (customAlert.enabled === false) return;
@@ -634,34 +905,55 @@ export default function App() {
 
               if (soundEnabled && claimCrossTabAutoAnnounceLock(customKey)) {
                 const dispatchId = ++autoAnnounceDispatchIdRef.current;
-                Promise.all([
-                  getOrFetchAudioUrl(item.schedule, `custom_${customAlert.id}` as any, 'id'),
-                  getOrFetchAudioUrl(item.schedule, `custom_${customAlert.id}` as any, 'en'),
-                ]).then(([audioUrlId, audioUrlEn]) => {
+                const urlToPlayId = customAlert.audioUrl || undefined;
+                const urlToPlayEn = customAlert.audioEnUrl || undefined;
+
+                const startCustom = (finalId?: string, finalEn?: string) => {
                   if (dispatchId !== autoAnnounceDispatchIdRef.current) return;
-                  const urlToPlayId = audioUrlId || customAlert.audioUrl;
-                  const urlToPlayEn = audioUrlEn || customAlert.audioEnUrl;
-                  if (urlToPlayId || urlToPlayEn) {
-                    triggerCustomMp3Alert(urlToPlayId || '', volume, urlToPlayEn);
+                  if (finalId || finalEn) {
+                    triggerCustomMp3Alert(finalId || '', volume, finalEn);
                     setActiveToastAlert({
                       train: item,
                       type: 'CUSTOM_MP3',
                       customLabel: customAlert.label,
-                      customAudioUrl: urlToPlayId,
-                      customAudioEnUrl: urlToPlayEn,
+                      customAudioUrl: finalId,
+                      customAudioEnUrl: finalEn,
                     });
                   }
-                });
+                };
+
+                if (urlToPlayId || urlToPlayEn) {
+                  startCustom(urlToPlayId, urlToPlayEn);
+                } else {
+                  void getOrFetchAudioUrl(item.schedule, `custom_${customAlert.id}` as any, 'id').then(
+                    (fetchedId) => {
+                      startCustom(fetchedId || undefined, undefined);
+                    }
+                  );
+                }
               }
             }
           }
         });
       }
     });
-  }, [computedSchedules, currentTime, soundEnabled, volume, isDbConnected, isSimulated, appSettings, gateAnimationEnabled]);
+  }, [computedSchedules, currentTime, soundEnabled, volume, isDbConnected, isSettingsLoaded, isSimulated, appSettings, gateAnimationEnabled]);
 
-  const handleReplayToastAlert = () => {
+  const handleReplayToastAlert = async () => {
     if (!activeToastAlert) return;
+    const synced = await ensureAppSettingsLoaded();
+    const effectiveVolume =
+      typeof synced.masterVolume === 'number' && Number.isFinite(synced.masterVolume)
+        ? Math.max(0.1, Math.min(1, synced.masterVolume))
+        : volume;
+    setTailDuckingConfig({
+      enabled: synced.tailDuckingEnabled !== false,
+      tailPercent: typeof synced.tailDuckingPercent === 'number' ? synced.tailDuckingPercent : 10,
+      tailSeconds: typeof synced.tailDuckingSeconds === 'number' ? synced.tailDuckingSeconds : 6,
+    });
+    setChimeVolumePercent(typeof synced.chimeVolumePercent === 'number' ? synced.chimeVolumePercent : 20);
+    setSegmentDuckingRules(Array.isArray(synced.segmentDuckingRules) ? synced.segmentDuckingRules : []);
+
     const { train, type, customAudioUrl, customAudioEnUrl } = activeToastAlert;
 
     if (type === 'PRE_OPEN') {
@@ -671,7 +963,7 @@ export default function App() {
         train.schedule.feederTrainNo,
         train.checkingStartTime,
         train.departureTime,
-        volume,
+        effectiveVolume,
         urlId,
         urlEn
       );
@@ -688,7 +980,7 @@ export default function App() {
       triggerGateOpenedAlert(
         train.schedule.feederTrainNo,
         train.departureTime,
-        volume,
+        effectiveVolume,
         urlId,
         urlEn
       );
@@ -706,12 +998,12 @@ export default function App() {
         train.schedule.feederTrainNo,
         train.departureTime,
         train.minutesUntilCloseGate,
-        volume,
+        effectiveVolume,
         urlId,
         urlEn
       );
     } else if (type === 'CUSTOM_MP3' && (customAudioUrl || customAudioEnUrl)) {
-      triggerCustomMp3Alert(customAudioUrl || '', volume, customAudioEnUrl);
+      triggerCustomMp3Alert(customAudioUrl || '', effectiveVolume, customAudioEnUrl);
     }
   };
 
@@ -801,7 +1093,11 @@ export default function App() {
       ? 'Pengaturan audio universal, master volume, peredam akhiran, animasi gate, dan meter dBFS.'
       : 'Atur jadwal KA Feeder & Whoosh, status delay, dan kelola file MP3 pengumuman.';
 
+  const activeSoundAccountLabel =
+    appSettings?.soundAccountName || 'Akun Utama (Default)';
+
   const staffName =
+    appSettings?.soundAccountName ||
     currentUser?.displayName ||
     (currentUser?.isAnonymous ? 'Petugas Demo' : currentUser?.email) ||
     'Petugas Stasiun';
@@ -847,7 +1143,7 @@ export default function App() {
                   ? 'bg-white/90 hover:bg-red-50 border-red-300 text-red-700 hover:text-red-900'
                   : 'bg-[#071329]/80 hover:bg-blue-900/90 border-blue-800/60 hover:border-cyan-400 text-blue-300 hover:text-white'
               }`}
-              title="Akses Konfigurasi Petugas (Wajib Login)"
+              title={`Akses Konfigurasi Petugas · Profil Sound: ${activeSoundAccountLabel}`}
             >
               <Shield className={`w-3.5 h-3.5 ${theme === 'light' ? 'text-red-600' : 'text-cyan-400'}`} />
               <span className="hidden sm:inline">Akses Petugas</span>
@@ -949,7 +1245,9 @@ export default function App() {
                   </div>
                   <div className="min-w-0">
                     <div className="text-xs font-bold text-slate-900 truncate">{staffName}</div>
-                    <div className="text-[10px] text-slate-500">Petugas Aktif</div>
+                    <div className="text-[10px] text-slate-500 truncate">
+                      {appSettings?.soundAccountHardware || 'Profil Sound Aktif'}
+                    </div>
                   </div>
                 </div>
                 <button
@@ -1031,8 +1329,8 @@ export default function App() {
                 <div className="p-4 border-t border-slate-200 flex items-center justify-between gap-2">
                   <div className="min-w-0">
                     <div className="text-xs font-bold text-slate-900 truncate">{staffName}</div>
-                    <div className="text-[11px] text-slate-500">
-                      {isDbConnected ? 'Database Terhubung' : 'Mode Offline'}
+                    <div className="text-[11px] text-slate-500 truncate">
+                      {appSettings?.soundAccountHardware || (isDbConnected ? 'Database Terhubung' : 'Mode Offline')}
                     </div>
                   </div>
                   <button
@@ -1114,6 +1412,20 @@ export default function App() {
                     onToggleGateAnimation={handleToggleGateAnimation}
                     activeSection={adminSection}
                     onChangeSection={setAdminSection}
+                    broadcastPresence={broadcastPresence}
+                    isBroadcastConnected={isBroadcastConnected}
+                    activeBroadcastCommand={activeBroadcastCommand}
+                    onSoundAccountChanged={(account) => {
+                      setCurrentUser((prev) => {
+                        if (!prev) return prev;
+                        return {
+                          ...prev,
+                          displayName: account.name,
+                          soundAccountId: account.id,
+                          soundAccountHardware: account.hardwareLabel || '',
+                        } as StationStaffUser;
+                      });
+                    }}
                   />
                 )}
               </div>

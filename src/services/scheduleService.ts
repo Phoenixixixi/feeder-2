@@ -1,15 +1,41 @@
 import { FeederSchedule, INITIAL_SCHEDULES, addMinutesToTime, calculateDurationMinutes, CustomAudioAlert } from '../data/scheduleData';
 import { purgeLegacyIndexedDB } from './audioStorage';
+import type { AudioSegmentDuckingRule } from '../utils/audioAlert';
 
 export type AudioSlot = 'pre_open' | 'gate_open' | 'closing' | 'default';
 export type AudioLanguage = 'id' | 'en';
 
+export interface SoundAccountAudioConfig {
+  masterVolume: number;
+  chimeVolumePercent: number;
+  tailDuckingEnabled: boolean;
+  tailDuckingPercent: number;
+  tailDuckingSeconds: number;
+  segmentDuckingRules: AudioSegmentDuckingRule[];
+}
+
+export interface SoundConfigAccount {
+  id: string;
+  name: string;
+  hardwareLabel: string;
+  isDefault: boolean;
+  pinLength: number;
+  soundConfig: SoundAccountAudioConfig;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+}
+
 export interface AppSettings {
   gateAnimationEnabled: boolean;
   masterVolume?: number;
+  chimeVolumePercent?: number;
   tailDuckingEnabled?: boolean;
   tailDuckingPercent?: number;
   tailDuckingSeconds?: number;
+  segmentDuckingRules?: AudioSegmentDuckingRule[];
+  soundAccountId?: string;
+  soundAccountName?: string;
+  soundAccountHardware?: string;
   universalPreOpenUrl?: string;
   universalPreOpenFileName?: string;
   universalPreOpenEnUrl?: string;
@@ -18,28 +44,72 @@ export interface AppSettings {
   updatedBy?: string;
 }
 
+const ACTIVE_SOUND_ACCOUNT_STORAGE_KEY = 'feeder_active_sound_account_id';
+const DEFAULT_SOUND_ACCOUNT_ID = 'default';
+
+function readStoredSoundAccountId(): string {
+  if (typeof window === 'undefined') return DEFAULT_SOUND_ACCOUNT_ID;
+  try {
+    const saved = localStorage.getItem(ACTIVE_SOUND_ACCOUNT_STORAGE_KEY);
+    if (saved && saved.trim()) return saved.trim();
+  } catch {
+    // ignore
+  }
+  return DEFAULT_SOUND_ACCOUNT_ID;
+}
+
+let activeSoundAccountId: string = readStoredSoundAccountId();
+let settingsAccountGeneration = 0;
+
+export function getActiveSoundAccountId(): string {
+  return activeSoundAccountId;
+}
+
 // Immediately purge any legacy IndexedDB storage (`feeder_audio_db`) so Smart TVs reclaim RAM/disk
 if (typeof window !== 'undefined') {
   void purgeLegacyIndexedDB();
+  window.addEventListener('storage', (ev) => {
+    if (ev.key === ACTIVE_SOUND_ACCOUNT_STORAGE_KEY) {
+      const nextId = (ev.newValue || DEFAULT_SOUND_ACCOUNT_ID).trim() || DEFAULT_SOUND_ACCOUNT_ID;
+      if (nextId !== activeSoundAccountId) {
+        activeSoundAccountId = nextId;
+        settingsAccountGeneration += 1;
+        hasFetchedSettingsFromDb = false;
+        settingsFetchInFlight = null;
+        void fetchAndSyncAppSettings().catch(() => {});
+      }
+    }
+  });
 }
 
 // In-memory schedules cache (lightweight metadata + HTTP stream URLs only, zero base64 blobs)
 let inMemorySchedules: FeederSchedule[] = INITIAL_SCHEDULES.map((s) => ({ ...s }));
 const subscribers = new Set<(schedules: FeederSchedule[]) => void>();
 
-// In-memory app settings cache
+// In-memory app settings cache (conservative 0.35 fallback until MongoDB pids_config responds)
 let inMemorySettings: AppSettings = {
   gateAnimationEnabled: false,
-  masterVolume: 0.8,
+  masterVolume: 0.35,
+  chimeVolumePercent: 20,
   tailDuckingEnabled: true,
   tailDuckingPercent: 10,
   tailDuckingSeconds: 6,
+  segmentDuckingRules: [],
+  soundAccountId: activeSoundAccountId,
+  soundAccountName: 'Akun Utama (Default)',
+  soundAccountHardware: '',
   universalPreOpenUrl: '',
   universalPreOpenFileName: undefined,
   universalPreOpenEnUrl: '',
   universalPreOpenEnFileName: undefined,
 };
+let hasFetchedSettingsFromDb = false;
+let settingsFetchInFlight: Promise<AppSettings> | null = null;
 const settingsSubscribers = new Set<(settings: AppSettings) => void>();
+
+export function hasLoadedAppSettingsFromDb(): boolean {
+  return hasFetchedSettingsFromDb;
+}
 
 // Short-lived lightweight metadata cache for audio keys in MongoDB
 interface AudioMetaEntry {
@@ -1126,56 +1196,237 @@ export async function applyCustomAlertToAllSchedules(
   onProgress?.(100, 'Selesai! Audio kustom diterapkan ke 31 jadwal di MongoDB Atlas.');
 }
 
+async function fetchAndSyncAppSettings(): Promise<AppSettings> {
+  if (settingsFetchInFlight) {
+    return settingsFetchInFlight;
+  }
+
+  const requestAccountId = activeSoundAccountId || DEFAULT_SOUND_ACCOUNT_ID;
+  const requestGen = settingsAccountGeneration;
+
+  settingsFetchInFlight = (async () => {
+    const res = await fetch(
+      `/api/settings?accountId=${encodeURIComponent(requestAccountId)}`,
+      { cache: 'no-store' }
+    );
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    const data = await res.json();
+
+    // Ignore stale response if active sound account switched mid-request
+    if (requestGen !== settingsAccountGeneration) {
+      return { ...inMemorySettings };
+    }
+
+    const resolvedAccountId =
+      typeof data.soundAccountId === 'string' && data.soundAccountId.trim()
+        ? data.soundAccountId.trim()
+        : DEFAULT_SOUND_ACCOUNT_ID;
+
+    if (resolvedAccountId !== activeSoundAccountId) {
+      activeSoundAccountId = resolvedAccountId;
+      try {
+        localStorage.setItem(ACTIVE_SOUND_ACCOUNT_STORAGE_KEY, resolvedAccountId);
+      } catch {
+        // ignore
+      }
+    }
+
+    inMemorySettings = {
+      gateAnimationEnabled: data.gateAnimationEnabled === true,
+      masterVolume:
+        typeof data.masterVolume === 'number' && Number.isFinite(data.masterVolume)
+          ? Math.max(0.1, Math.min(1, data.masterVolume))
+          : 0.35,
+      chimeVolumePercent:
+        typeof data.chimeVolumePercent === 'number' && Number.isFinite(data.chimeVolumePercent)
+          ? Math.max(5, Math.min(100, Math.round(data.chimeVolumePercent)))
+          : 20,
+      tailDuckingEnabled:
+        typeof data.tailDuckingEnabled === 'boolean' ? data.tailDuckingEnabled : true,
+      tailDuckingPercent:
+        typeof data.tailDuckingPercent === 'number' && Number.isFinite(data.tailDuckingPercent)
+          ? Math.max(5, Math.min(100, Math.round(data.tailDuckingPercent)))
+          : 10,
+      tailDuckingSeconds:
+        typeof data.tailDuckingSeconds === 'number' && Number.isFinite(data.tailDuckingSeconds)
+          ? Math.max(1.0, Math.min(15.0, data.tailDuckingSeconds))
+          : 6,
+      segmentDuckingRules: Array.isArray(data.segmentDuckingRules) ? data.segmentDuckingRules : [],
+      soundAccountId: resolvedAccountId,
+      soundAccountName:
+        typeof data.soundAccountName === 'string' && data.soundAccountName.trim()
+          ? data.soundAccountName.trim()
+          : 'Akun Utama (Default)',
+      soundAccountHardware:
+        typeof data.soundAccountHardware === 'string' ? data.soundAccountHardware.trim() : '',
+      universalPreOpenUrl: data.universalPreOpenUrl || '',
+      universalPreOpenFileName: data.universalPreOpenFileName || undefined,
+      universalPreOpenEnUrl: data.universalPreOpenEnUrl || '',
+      universalPreOpenEnFileName: data.universalPreOpenEnFileName || undefined,
+      updatedAt: data.updatedAt,
+      updatedBy: data.updatedBy,
+    };
+    hasFetchedSettingsFromDb = true;
+    notifySettingsSubscribers();
+    return { ...inMemorySettings };
+  })();
+
+  try {
+    return await settingsFetchInFlight;
+  } finally {
+    settingsFetchInFlight = null;
+  }
+}
+
 /**
- * Subscribes to real-time global app settings from MongoDB Atlas.
+ * Switches the active hardware/sound configuration account for this browser/device
+ * and immediately synchronizes all sound settings from MongoDB.
+ */
+export async function setActiveSoundAccountId(accountId: string): Promise<AppSettings> {
+  const cleanId = (accountId || DEFAULT_SOUND_ACCOUNT_ID).trim() || DEFAULT_SOUND_ACCOUNT_ID;
+  activeSoundAccountId = cleanId;
+  settingsAccountGeneration += 1;
+  hasFetchedSettingsFromDb = false;
+  settingsFetchInFlight = null;
+  try {
+    localStorage.setItem(ACTIVE_SOUND_ACCOUNT_STORAGE_KEY, cleanId);
+  } catch {
+    // ignore
+  }
+  return fetchAndSyncAppSettings();
+}
+
+export async function fetchSoundAccounts(): Promise<SoundConfigAccount[]> {
+  const res = await fetch('/api/sound-accounts', { cache: 'no-store' });
+  const data = await res.json().catch(() => []);
+  if (!res.ok) {
+    throw new Error(data?.error || 'Gagal memuat daftar akun konfigurasi sound.');
+  }
+  return Array.isArray(data) ? data : [];
+}
+
+export async function loginSoundAccount(
+  pin: string,
+  accountId?: string
+): Promise<SoundConfigAccount> {
+  const res = await fetch('/api/sound-accounts/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      pin,
+      ...(accountId ? { accountId } : {}),
+    }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.account) {
+    throw new Error(data?.error || 'PIN tidak valid.');
+  }
+  return data.account as SoundConfigAccount;
+}
+
+export async function createSoundAccount(payload: {
+  name: string;
+  hardwareLabel?: string;
+  pin: string;
+  copyFromAccountId?: string;
+}): Promise<SoundConfigAccount> {
+  const res = await fetch('/api/sound-accounts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data?.error || 'Gagal membuat akun konfigurasi sound.');
+  }
+  return data as SoundConfigAccount;
+}
+
+export async function updateSoundAccount(
+  id: string,
+  payload: {
+    name?: string;
+    hardwareLabel?: string;
+    pin?: string;
+  }
+): Promise<SoundConfigAccount> {
+  const res = await fetch(`/api/sound-accounts/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data?.error || 'Gagal memperbarui akun konfigurasi sound.');
+  }
+  if (id === activeSoundAccountId) {
+    void fetchAndSyncAppSettings().catch(() => {});
+  }
+  return data as SoundConfigAccount;
+}
+
+export async function deleteSoundAccount(id: string): Promise<void> {
+  const res = await fetch(`/api/sound-accounts/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data?.error || 'Gagal menghapus akun konfigurasi sound.');
+  }
+  if (id === activeSoundAccountId) {
+    await setActiveSoundAccountId(DEFAULT_SOUND_ACCOUNT_ID);
+  }
+}
+
+/**
+ * Ensures MongoDB pids_config & active sound account settings (masterVolume, chimeVolumePercent, tailDucking*)
+ * have been loaded at least once before any audio plays on a newly opened device/laptop.
+ */
+export async function ensureAppSettingsLoaded(timeoutMs = 5000): Promise<AppSettings> {
+  if (hasFetchedSettingsFromDb) {
+    return { ...inMemorySettings };
+  }
+  try {
+    return await Promise.race([
+      fetchAndSyncAppSettings(),
+      new Promise<AppSettings>((resolve) =>
+        setTimeout(() => resolve({ ...inMemorySettings }), timeoutMs)
+      ),
+    ]);
+  } catch {
+    return { ...inMemorySettings };
+  }
+}
+
+/**
+ * Subscribes to real-time global + active sound account settings from MongoDB Atlas.
+ * Only emits once actual database settings have been synced so cold boots never flash default 80% volume.
  */
 export function subscribeAppSettings(
   onData: (settings: AppSettings) => void,
   onError?: (err: Error) => void
 ): () => void {
   settingsSubscribers.add(onData);
-  onData({ ...inMemorySettings });
+  if (hasFetchedSettingsFromDb) {
+    onData({ ...inMemorySettings });
+  }
 
   let isMounted = true;
 
   const pullSettings = async () => {
     try {
-      const res = await fetch('/api/settings');
-      if (!res.ok) return;
-      const data = await res.json();
-      if (!isMounted) return;
-
-      inMemorySettings = {
-        gateAnimationEnabled: data.gateAnimationEnabled === true,
-        masterVolume:
-          typeof data.masterVolume === 'number' && Number.isFinite(data.masterVolume)
-            ? data.masterVolume
-            : 0.8,
-        tailDuckingEnabled:
-          typeof data.tailDuckingEnabled === 'boolean' ? data.tailDuckingEnabled : true,
-        tailDuckingPercent:
-          typeof data.tailDuckingPercent === 'number' && Number.isFinite(data.tailDuckingPercent)
-            ? data.tailDuckingPercent
-            : 10,
-        tailDuckingSeconds:
-          typeof data.tailDuckingSeconds === 'number' && Number.isFinite(data.tailDuckingSeconds)
-            ? data.tailDuckingSeconds
-            : 6,
-        universalPreOpenUrl: data.universalPreOpenUrl || '',
-        universalPreOpenFileName: data.universalPreOpenFileName || undefined,
-        universalPreOpenEnUrl: data.universalPreOpenEnUrl || '',
-        universalPreOpenEnFileName: data.universalPreOpenEnFileName || undefined,
-        updatedAt: data.updatedAt,
-        updatedBy: data.updatedBy,
-      };
-      notifySettingsSubscribers();
+      await fetchAndSyncAppSettings();
     } catch (err: any) {
       if (onError && isMounted) onError(err);
     }
   };
 
-  pullSettings();
-  const interval = setInterval(pullSettings, 6000);
+  void pullSettings();
+  const interval = setInterval(() => {
+    void pullSettings();
+  }, 6000);
 
   return () => {
     isMounted = false;
@@ -1185,23 +1436,26 @@ export function subscribeAppSettings(
 }
 
 /**
- * Updates global app settings in MongoDB Atlas.
+ * Updates settings in MongoDB Atlas (sound settings are scoped to activeSoundAccountId).
  */
 export async function updateAppSetting(updates: Partial<AppSettings>): Promise<void> {
   const now = new Date().toISOString();
+  const targetAccountId = activeSoundAccountId || DEFAULT_SOUND_ACCOUNT_ID;
   inMemorySettings = {
     ...inMemorySettings,
     ...updates,
+    soundAccountId: targetAccountId,
     updatedAt: now,
   };
   notifySettingsSubscribers();
 
   try {
-    const res = await fetch('/api/settings', {
+    const res = await fetch(`/api/settings?accountId=${encodeURIComponent(targetAccountId)}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         ...updates,
+        accountId: targetAccountId,
         updatedAt: now,
       }),
     });
