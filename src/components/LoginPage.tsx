@@ -25,9 +25,6 @@ interface LoginPageProps {
   onCancel: () => void;
 }
 
-// Fallback PIN jika server sementara tidak terjangkau
-const FALLBACK_DEFAULT_PIN = '121234';
-
 export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess, onCancel }) => {
   const [pin, setPin] = useState('');
   const [showPin, setShowPin] = useState(false);
@@ -69,33 +66,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess, onCancel }) => 
 
     setIsSubmitting(true);
     try {
-      let account: SoundConfigAccount;
-      try {
-        account = await loginSoundAccount(cleanPin, selectedAccountId || undefined);
-      } catch (err: any) {
-        const msg = String(err?.message || '');
-        const isNetworkError =
-          msg.includes('Failed to fetch') || msg.includes('NetworkError');
-        if (isNetworkError && cleanPin === FALLBACK_DEFAULT_PIN) {
-          account = {
-            id: 'default',
-            name: 'Akun Utama (Default)',
-            hardwareLabel: 'Perangkat Utama / Default TOA',
-            isDefault: true,
-            pinLength: 6,
-            soundConfig: {
-              masterVolume: 0.35,
-              chimeVolumePercent: 20,
-              tailDuckingEnabled: true,
-              tailDuckingPercent: 10,
-              tailDuckingSeconds: 6,
-              segmentDuckingRules: [],
-            },
-          };
-        } else {
-          throw err;
-        }
-      }
+      const account = await loginSoundAccount(cleanPin, selectedAccountId || undefined);
 
       await setActiveSoundAccountId(account.id).catch(() => {});
 

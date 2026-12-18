@@ -1307,13 +1307,39 @@ export async function fetchSoundAccounts(): Promise<SoundConfigAccount[]> {
   return Array.isArray(data) ? data : [];
 }
 
+export async function fetchAuthSession(): Promise<{
+  authenticated: boolean;
+  account: SoundConfigAccount | null;
+}> {
+  const res = await fetch('/api/auth/session', {
+    cache: 'no-store',
+    credentials: 'include',
+  });
+  if (!res.ok) {
+    return { authenticated: false, account: null };
+  }
+  const data = await res.json().catch(() => ({}));
+  return {
+    authenticated: Boolean(data?.authenticated && data?.account),
+    account: data?.account || null,
+  };
+}
+
+export async function logoutAuthSession(): Promise<void> {
+  await fetch('/api/auth/logout', {
+    method: 'POST',
+    credentials: 'include',
+  }).catch(() => {});
+}
+
 export async function loginSoundAccount(
   pin: string,
   accountId?: string
 ): Promise<SoundConfigAccount> {
-  const res = await fetch('/api/sound-accounts/login', {
+  const res = await fetch('/api/auth/login', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
     body: JSON.stringify({
       pin,
       ...(accountId ? { accountId } : {}),

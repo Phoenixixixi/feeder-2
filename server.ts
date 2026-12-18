@@ -1,6 +1,10 @@
 import express from 'express';
 import cors from 'cors';
 import dotenv from 'dotenv';
+import session from 'express-session';
+import passport from 'passport';
+import { Strategy as LocalStrategy } from 'passport-local';
+import MongoStore from 'connect-mongo';
 import { MongoClient } from 'mongodb';
 import path from 'path';
 import os from 'os';
@@ -22,13 +26,59 @@ const __dirname = path.dirname(__filename);
 const PORT = parseInt(process.env.PORT || '3000', 10);
 const MONGODB_URI = process.env.MONGODB_URI || '';
 const DB_NAME = process.env.MONGODB_DB_NAME || 'feeder-bdg';
+const SESSION_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000; // 30 hari
+const SESSION_SECRET = process.env.SESSION_SECRET || 'kcic-feeder-pids-session-secret-2026';
 
 const app = express();
 
 // High limits for handling base64 MP3 audio uploads reliably
-app.use(cors());
+app.use(cors({ origin: true, credentials: true }));
 app.use(express.json({ limit: '60mb' }));
 app.use(express.urlencoded({ limit: '60mb', extended: true }));
+
+app.use(
+  session({
+    name: 'feeder.sid',
+    secret: SESSION_SECRET,
+    resave: false,
+    saveUninitialized: false,
+    rolling: true,
+    ...(MONGODB_URI
+      ? {
+          store: MongoStore.create({
+            mongoUrl: MONGODB_URI,
+            dbName: DB_NAME,
+            collectionName: 'sessions',
+            ttl: Math.floor(SESSION_MAX_AGE_MS / 1000),
+          }),
+        }
+      : {}),
+    cookie: {
+      httpOnly: true,
+      sameSite: 'lax',
+      secure: false, // LAN / local HTTP server
+      maxAge: SESSION_MAX_AGE_MS,
+    },
+  })
+);
+
+app.use(passport.initialize());
+app.use(passport.session());
+
+function requireAdminAuth(req: express.Request, res: express.Response, next: express.NextFunction) {
+  if (req.isAuthenticated && req.isAuthenticated() && req.user) {
+    return next();
+  }
+  return res.status(401).json({
+    error: 'Unauthorized: akses hanya untuk akun petugas yang sudah login.',
+  });
+}
+
+// Protect all /api/admin* routes from public access
+app.use('/api/admin', requireAdminAuth);
+app.get('/api/admin/session', (req, res) => {
+  res.json({ ok: true, authenticated: true, account: req.user });
+});
 
 // MongoDB Connection
 let mongoClient: MongoClient | null = null;
@@ -352,7 +402,7 @@ app.get('/api/broadcast/state', async (_req, res) => {
   });
 });
 
-app.post('/api/broadcast/play', async (req, res) => {
+app.post('/api/broadcast/play', requireAdminAuth, async (req, res) => {
   try {
     const body = req.body || {};
     const nowMs = Date.now();
@@ -401,7 +451,7 @@ app.post('/api/broadcast/play', async (req, res) => {
   }
 });
 
-app.post('/api/broadcast/stop', async (req, res) => {
+app.post('/api/broadcast/stop', requireAdminAuth, async (req, res) => {
   try {
     const nowMs = Date.now();
     const command: BroadcastCommand = {
@@ -629,7 +679,7 @@ app.get('/api/schedules', async (req, res) => {
 });
 
 // UPDATE single schedule
-app.put('/api/schedules/:id', async (req, res) => {
+app.put('/api/schedules/:id', requireAdminAuth, async (req, res) => {
   try {
     const { id } = req.params;
     const updates = req.body || {};
@@ -677,7 +727,7 @@ app.put('/api/schedules/:id', async (req, res) => {
 });
 
 // DELETE schedule
-app.delete('/api/schedules/:id', async (req, res) => {
+app.delete('/api/schedules/:id', requireAdminAuth, async (req, res) => {
   try {
     const { id } = req.params;
     const database = await getDb();
@@ -695,7 +745,7 @@ app.delete('/api/schedules/:id', async (req, res) => {
 });
 
 // CLEAR ALL AUDIOS from all schedules
-app.post('/api/schedules/clear-audios', async (req, res) => {
+app.post('/api/schedules/clear-audios', requireAdminAuth, async (req, res) => {
   try {
     const database = await getDb();
     const schedulesColl = database.collection('schedules');
@@ -751,7 +801,7 @@ app.post('/api/schedules/clear-audios', async (req, res) => {
 });
 
 // RESET schedules to default
-app.post('/api/schedules/reset', async (req, res) => {
+app.post('/api/schedules/reset', requireAdminAuth, async (req, res) => {
   try {
     const database = await getDb();
     const schedulesColl = database.collection('schedules');
@@ -928,51 +978,122 @@ app.get('/api/sound-accounts', async (_req, res) => {
   }
 });
 
-// LOGIN via PIN (optionally targeting a specific accountId)
-app.post('/api/sound-accounts/login', async (req, res) => {
+// Passport LocalStrategy for sound_accounts PIN authentication
+passport.use(
+  new LocalStrategy(
+    {
+      usernameField: 'accountId',
+      passwordField: 'pin',
+      passReqToCallback: true,
+    },
+    async (_req, accountId, pin, done) => {
+      try {
+        const cleanPin = sanitizeSoundPin(pin);
+        if (!cleanPin) {
+          return done(null, false, { message: 'PIN harus berupa 4 hingga 6 digit angka.' });
+        }
+
+        const database = await getDb();
+        await ensureDefaultSoundAccount(database);
+        const accountsColl = database.collection('sound_accounts');
+
+        const requestedAccountId =
+          typeof accountId === 'string' && accountId.trim() && accountId.trim() !== 'auto'
+            ? accountId.trim()
+            : null;
+
+        if (requestedAccountId) {
+          const target = await accountsColl.findOne({ _id: requestedAccountId });
+          if (!target) {
+            return done(null, false, { message: 'Akun konfigurasi sound tidak ditemukan.' });
+          }
+          if (String(target.pin) !== cleanPin) {
+            return done(null, false, { message: `PIN salah untuk akun "${target.name}".` });
+          }
+          return done(null, toPublicSoundAccount(target));
+        }
+
+        const matched = await accountsColl.findOne({ pin: cleanPin });
+        if (!matched) {
+          return done(null, false, {
+            message: 'PIN salah atau tidak cocok dengan akun konfigurasi mana pun.',
+          });
+        }
+        return done(null, toPublicSoundAccount(matched));
+      } catch (err: any) {
+        return done(err);
+      }
+    }
+  )
+);
+
+passport.serializeUser((user: any, done) => {
+  done(null, user.id);
+});
+
+passport.deserializeUser(async (id: string, done) => {
   try {
-    const cleanPin = sanitizeSoundPin(req.body?.pin);
-    const requestedAccountId =
-      typeof req.body?.accountId === 'string' && req.body.accountId.trim()
-        ? req.body.accountId.trim()
-        : null;
-
-    if (!cleanPin) {
-      return res.status(400).json({ error: 'PIN harus berupa 4 hingga 6 digit angka.' });
-    }
-
     const database = await getDb();
-    await ensureDefaultSoundAccount(database);
-    const accountsColl = database.collection('sound_accounts');
-
-    if (requestedAccountId) {
-      const target = await accountsColl.findOne({ _id: requestedAccountId });
-      if (!target) {
-        return res.status(404).json({ error: 'Akun konfigurasi sound tidak ditemukan.' });
-      }
-      if (String(target.pin) !== cleanPin) {
-        return res.status(401).json({
-          error: `PIN salah untuk akun "${target.name}".`,
-        });
-      }
-      return res.json({ ok: true, account: toPublicSoundAccount(target) });
-    }
-
-    const matched = await accountsColl.findOne({ pin: cleanPin });
-    if (!matched) {
-      return res.status(401).json({
-        error: 'PIN salah atau tidak cocok dengan akun konfigurasi mana pun.',
-      });
-    }
-
-    res.json({ ok: true, account: toPublicSoundAccount(matched) });
-  } catch (err: any) {
-    res.status(500).json({ error: 'Gagal memverifikasi PIN: ' + err.message });
+    const doc = await database.collection('sound_accounts').findOne({ _id: id });
+    if (!doc) return done(null, false);
+    return done(null, toPublicSoundAccount(doc));
+  } catch (err) {
+    return done(err);
   }
 });
 
+function handlePassportPinLogin(req: express.Request, res: express.Response, next: express.NextFunction) {
+  if (!req.body) req.body = {};
+  if (!req.body.accountId || typeof req.body.accountId !== 'string' || !req.body.accountId.trim()) {
+    req.body.accountId = 'auto';
+  }
+  passport.authenticate('local', (err: any, user: any, info: any) => {
+    if (err) {
+      return res.status(500).json({ error: 'Gagal memverifikasi PIN: ' + err.message });
+    }
+    if (!user) {
+      return res.status(401).json({
+        error: info?.message || 'PIN salah atau akun tidak ditemukan.',
+      });
+    }
+    req.logIn(user, (loginErr) => {
+      if (loginErr) {
+        return res.status(500).json({ error: 'Gagal membuat session login: ' + loginErr.message });
+      }
+      return res.json({ ok: true, authenticated: true, account: user });
+    });
+  })(req, res, next);
+}
+
+// Check current 30-day Passport session
+app.get('/api/auth/session', (req, res) => {
+  if (req.isAuthenticated && req.isAuthenticated() && req.user) {
+    return res.json({ authenticated: true, account: req.user });
+  }
+  return res.json({ authenticated: false, account: null });
+});
+
+// LOGIN via Passport LocalStrategy (creates 30-day session)
+app.post('/api/auth/login', handlePassportPinLogin);
+
+// LOGOUT (destroys Passport session & clears cookie)
+app.post('/api/auth/logout', (req, res) => {
+  req.logout((err) => {
+    if (err) {
+      return res.status(500).json({ error: 'Gagal logout: ' + err.message });
+    }
+    req.session.destroy(() => {
+      res.clearCookie('feeder.sid');
+      res.json({ ok: true });
+    });
+  });
+});
+
+// LOGIN via PIN (backwards-compatible endpoint backed by Passport session)
+app.post('/api/sound-accounts/login', handlePassportPinLogin);
+
 // CREATE new sound configuration account
-app.post('/api/sound-accounts', async (req, res) => {
+app.post('/api/sound-accounts', requireAdminAuth, async (req, res) => {
   try {
     const name = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 80) : '';
     const hardwareLabel =
@@ -1033,7 +1154,7 @@ app.post('/api/sound-accounts', async (req, res) => {
 });
 
 // UPDATE sound configuration account metadata / PIN
-app.put('/api/sound-accounts/:id', async (req, res) => {
+app.put('/api/sound-accounts/:id', requireAdminAuth, async (req, res) => {
   try {
     const id = String(req.params.id || '').trim();
     if (!id) {
@@ -1101,7 +1222,7 @@ app.put('/api/sound-accounts/:id', async (req, res) => {
 });
 
 // DELETE non-default sound configuration account
-app.delete('/api/sound-accounts/:id', async (req, res) => {
+app.delete('/api/sound-accounts/:id', requireAdminAuth, async (req, res) => {
   try {
     const id = String(req.params.id || '').trim();
     if (!id || id === DEFAULT_SOUND_ACCOUNT_ID) {
@@ -1196,7 +1317,7 @@ app.get('/api/settings', async (req, res) => {
 });
 
 // UPDATE settings (routes sound settings to active sound account, global settings to pids_config)
-app.put('/api/settings', async (req, res) => {
+app.put('/api/settings', requireAdminAuth, async (req, res) => {
   try {
     const updates = req.body || {};
     const database = await getDb();
@@ -1319,7 +1440,7 @@ app.put('/api/settings', async (req, res) => {
 });
 
 // SAVE audio (Single document up to 16MB in MongoDB Atlas!)
-app.post('/api/audio', async (req, res) => {
+app.post('/api/audio', requireAdminAuth, async (req, res) => {
   try {
     const { key, scheduleId, slot, lang, fileName, dataUrl, aliasFor } = req.body;
     if (!key) {
@@ -1386,7 +1507,7 @@ app.post('/api/audio', async (req, res) => {
 });
 
 // Idempotent batch audio loudness normalization endpoint for existing files
-app.post('/api/audio/normalize-all', async (req, res) => {
+app.post('/api/audio/normalize-all', requireAdminAuth, async (req, res) => {
   try {
     const database = await getDb();
     const force = Boolean(req.body?.force);
@@ -1748,7 +1869,7 @@ app.get('/api/audio/stream/:key', async (req, res) => {
 });
 
 // ANALYZE audio loudness & true peak dBFS via ffmpeg ebur128
-app.get('/api/audio/analyze/:key', async (req, res) => {
+app.get('/api/audio/analyze/:key', requireAdminAuth, async (req, res) => {
   try {
     const { key } = req.params;
     const entry = await loadAudioBufferForKey(key);
@@ -1830,7 +1951,7 @@ app.get('/api/audio', async (req, res) => {
 });
 
 // DELETE audio by key (also deletes any aliases pointing to this key)
-app.delete('/api/audio/:key', async (req, res) => {
+app.delete('/api/audio/:key', requireAdminAuth, async (req, res) => {
   try {
     const { key } = req.params;
     const database = await getDb();

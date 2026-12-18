@@ -14,6 +14,9 @@ import {
   updateAppSetting,
   ensureAppSettingsLoaded,
   hasLoadedAppSettingsFromDb,
+  fetchAuthSession,
+  logoutAuthSession,
+  setActiveSoundAccountId,
   AppSettings,
 } from './services/scheduleService';
 import {
@@ -383,25 +386,48 @@ export default function App() {
     }
   };
 
-  // Listen to Auth State
+  // Listen to Auth State & verify 30-day Passport session with server
   useEffect(() => {
+    let active = true;
+
+    const syncServerSession = async () => {
+      try {
+        const sessionData = await fetchAuthSession();
+        if (!active) return;
+        if (sessionData.authenticated && sessionData.account) {
+          const acc = sessionData.account;
+          const staffUser: StationStaffUser = {
+            uid: `staff-${acc.id}`,
+            email: 'petugas@stasiunbandung.id',
+            displayName: acc.name,
+            soundAccountId: acc.id,
+            soundAccountHardware: acc.hardwareLabel || '',
+            isAnonymous: false,
+            isStaffPin: true,
+          };
+          localStorage.setItem('feeder_staff_auth', JSON.stringify(staffUser));
+          setActiveSoundAccountId(acc.id).catch(() => {});
+          setCurrentUser(staffUser);
+        } else {
+          localStorage.removeItem('feeder_staff_auth');
+          setCurrentUser(null);
+        }
+      } catch {
+        // Keep existing state if server is temporarily unreachable
+      }
+    };
+
+    void syncServerSession();
+
     const unsub = onAuthStateChanged(auth, (user) => {
       if (user) {
         setCurrentUser(user);
-      } else {
-        try {
-          const saved = localStorage.getItem('feeder_staff_auth');
-          if (saved) {
-            setCurrentUser(JSON.parse(saved));
-          } else {
-            setCurrentUser(null);
-          }
-        } catch (e) {
-          setCurrentUser(null);
-        }
       }
     });
-    return () => unsub();
+    return () => {
+      active = false;
+      unsub();
+    };
   }, []);
 
   // Listen to MongoDB real-time schedule updates
@@ -1026,6 +1052,7 @@ export default function App() {
 
   const handleLogout = async () => {
     localStorage.removeItem('feeder_staff_auth');
+    await logoutAuthSession();
     try {
       await signOut(auth);
     } catch (e) {
