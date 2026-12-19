@@ -380,6 +380,20 @@ export default function App() {
         }
       }
       localStorage.setItem(storageKey, JSON.stringify({ tabId: tabInstanceIdRef.current, ts: now }));
+      // Clean up stale cross-tab lock keys older than 2 hours so localStorage never fills up
+      for (let i = localStorage.length - 1; i >= 0; i--) {
+        const k = localStorage.key(i);
+        if (k && k.startsWith('feeder_pids_announce_lock_') && k !== storageKey) {
+          try {
+            const old = JSON.parse(localStorage.getItem(k) || '{}') as { ts?: number };
+            if (!old?.ts || now - old.ts > 2 * 60 * 60 * 1000) {
+              localStorage.removeItem(k);
+            }
+          } catch {
+            localStorage.removeItem(k);
+          }
+        }
+      }
       return true;
     } catch {
       return true;
@@ -441,7 +455,7 @@ export default function App() {
       },
       (err) => {
         console.warn('MongoDB schedules fetch error, continuing with cached/initial schedules:', err);
-        setIsDbConnected(false);
+        setIsDbConnected((prev) => prev);
       }
     );
     return () => unsub();

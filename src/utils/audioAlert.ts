@@ -377,7 +377,25 @@ export function resetAudioMeterPeakHold(): void {
   });
 }
 
+function resetStaleAudioContext() {
+  if (audioCtx) {
+    try {
+      if (audioCtx.state !== 'closed') {
+        void audioCtx.close().catch(() => {});
+      }
+    } catch {
+      // ignore
+    }
+  }
+  audioCtx = null;
+  masterSafetyNode = null;
+  meterAnalyserNode = null;
+}
+
 function getAudioContext(): AudioContext {
+  if (audioCtx && audioCtx.state === 'closed') {
+    resetStaleAudioContext();
+  }
   if (!audioCtx) {
     const AudioContextClass =
       window.AudioContext ||
@@ -386,11 +404,25 @@ function getAudioContext(): AudioContext {
     masterSafetyNode = null;
     meterAnalyserNode = null;
   }
-  // Safari / WebKit can enter 'suspended' or 'interrupted' state
+  // Safari / WebKit / idle Linux tabs can enter 'suspended' or 'interrupted' state
   if (audioCtx.state === 'suspended' || (audioCtx.state as string) === 'interrupted') {
     audioCtx.resume().catch(() => {});
   }
   return audioCtx;
+}
+
+// Keep AudioContext awake during long idle gaps between train schedules (24/7 PIDS)
+if (typeof window !== 'undefined') {
+  setInterval(() => {
+    if (!audioCtx) return;
+    if (audioCtx.state === 'closed') {
+      resetStaleAudioContext();
+      return;
+    }
+    if (audioCtx.state === 'suspended' || (audioCtx.state as string) === 'interrupted') {
+      audioCtx.resume().catch(() => {});
+    }
+  }, 60000);
 }
 
 /**
@@ -907,11 +939,20 @@ async function playSynthesizedStationChime(
 
     void (async () => {
       try {
-        const ctx = getAudioContext();
+        let ctx = getAudioContext();
         if (ctx.state === 'suspended' || (ctx.state as string) === 'interrupted') {
           await Promise.race([
             ctx.resume().catch(() => {}),
-            new Promise<void>((r) => setTimeout(r, 250)),
+            new Promise<void>((r) => setTimeout(r, 1000)),
+          ]);
+        }
+
+        if (ctx.state !== 'running') {
+          resetStaleAudioContext();
+          ctx = getAudioContext();
+          await Promise.race([
+            ctx.resume().catch(() => {}),
+            new Promise<void>((r) => setTimeout(r, 800)),
           ]);
         }
 
@@ -1341,11 +1382,43 @@ export async function playCustomAudio(audioUrl: string, volume = 0.8): Promise<b
   const result = await new Promise<boolean>((resolve) => {
     let fallbackStarted = false;
     let settled = false;
+    let watchdogTimer: ReturnType<typeof setTimeout> | null = null;
+    const clearWatchdog = () => {
+      if (watchdogTimer !== null) {
+        clearTimeout(watchdogTimer);
+        watchdogTimer = null;
+      }
+    };
     const finish = (success: boolean) => {
+      clearWatchdog();
       if (!settled) {
         settled = true;
         resolve(success);
       }
+    };
+
+    const armWatchdog = (ms: number) => {
+      clearWatchdog();
+      watchdogTimer = setTimeout(() => {
+        if (settled || myPlayToken !== activePlayToken) {
+          finish(false);
+          return;
+        }
+        console.warn('Audio playback stalled/timed out, trying Web Audio fallback');
+        if (activeAudioElement) {
+          releaseAudioElement(activeAudioElement);
+          activeAudioElement = null;
+        }
+        if (activeAudioMeterCleanup) {
+          activeAudioMeterCleanup();
+          activeAudioMeterCleanup = null;
+        }
+        if (!fallbackStarted) {
+          void runWebAudioFallback();
+        } else {
+          finish(false);
+        }
+      }, ms);
     };
 
     const runWebAudioFallback = async () => {
@@ -1354,9 +1427,12 @@ export async function playCustomAudio(audioUrl: string, volume = 0.8): Promise<b
         return;
       }
       fallbackStarted = true;
+      clearWatchdog();
       const webAudioSuccess = await playCustomAudioViaWebAudio(playableSrc, volume, myPlayToken, audioKey);
       finish(webAudioSuccess);
     };
+
+    armWatchdog(90000);
 
     try {
       const audio = new Audio();
