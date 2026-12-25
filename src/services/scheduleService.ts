@@ -1336,20 +1336,38 @@ export async function loginSoundAccount(
   pin: string,
   accountId?: string
 ): Promise<SoundConfigAccount> {
-  const res = await fetch('/api/auth/login', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    credentials: 'include',
-    body: JSON.stringify({
-      pin,
-      ...(accountId ? { accountId } : {}),
-    }),
+  const payload = JSON.stringify({
+    pin,
+    ...(accountId ? { accountId } : {}),
   });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok || !data?.account) {
-    throw new Error(data?.error || 'PIN tidak valid.');
+
+  const postLogin = async (url: string) => {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: payload,
+    });
+    const contentType = res.headers.get('content-type') || '';
+    const isJson = contentType.includes('application/json');
+    const data = isJson ? await res.json().catch(() => ({})) : null;
+    return { res, isJson, data };
+  };
+
+  let attempt = await postLogin('/api/auth/login');
+  // Fallback if backend hasn't been restarted with /api/auth/login yet
+  if (!attempt.isJson) {
+    attempt = await postLogin('/api/sound-accounts/login');
   }
-  return data.account as SoundConfigAccount;
+
+  if (!attempt.isJson) {
+    throw new Error('Server backend belum di-update/restart (endpoint login mengembalikan non-JSON).');
+  }
+
+  if (!attempt.res.ok || !attempt.data?.account) {
+    throw new Error(attempt.data?.error || 'PIN tidak valid.');
+  }
+  return attempt.data.account as SoundConfigAccount;
 }
 
 export async function createSoundAccount(payload: {
