@@ -12,6 +12,9 @@ let meterTimeDomainBuf: Float32Array<ArrayBuffer> | null = null;
 let activeAudioElement: HTMLAudioElement | null = null;
 let activeAudioMeterCleanup: (() => void) | null = null;
 let activeBufferSource: AudioBufferSourceNode | null = null;
+let activePlayAbortCallback: (() => void) | null = null;
+let activePlayingBlobUrl: string | null = null;
+let activeSpeechTimer: ReturnType<typeof setTimeout> | null = null;
 let activePlayToken = 0;
 let activeChimeCleanups = new Set<() => void>();
 let isAudioUnlocked = false;
@@ -829,10 +832,24 @@ function releaseAudioElement(audio: HTMLAudioElement | null): void {
 }
 
 /**
- * Stops any currently active announcement audio or speech synthesis.
+ * Stops low-level active audio primitives (element, buffer source, chimes, speech, timers)
+ * without invalidating outer announcement sessions (used internally by playCustomAudio).
  */
-export function stopCurrentAlertAudio(): void {
+function stopActiveAudioPrimitives(): void {
   activePlayToken++;
+  if (activeSpeechTimer !== null) {
+    clearTimeout(activeSpeechTimer);
+    activeSpeechTimer = null;
+  }
+  if (activePlayAbortCallback) {
+    const abort = activePlayAbortCallback;
+    activePlayAbortCallback = null;
+    try {
+      abort();
+    } catch {
+      // ignore
+    }
+  }
   if (activeChimeCleanups.size > 0) {
     const cleanups = Array.from(activeChimeCleanups);
     activeChimeCleanups.clear();
@@ -852,8 +869,10 @@ export function stopCurrentAlertAudio(): void {
     releaseAudioElement(activeAudioElement);
     activeAudioElement = null;
   }
+  activePlayingBlobUrl = null;
   if (activeBufferSource) {
     try {
+      activeBufferSource.onended = null;
       activeBufferSource.stop();
       activeBufferSource.disconnect();
       activeBufferSource.buffer = null;
@@ -869,6 +888,16 @@ export function stopCurrentAlertAudio(): void {
       // ignore
     }
   }
+}
+
+/**
+ * Stops any currently active announcement audio, speech synthesis, AND cancels
+ * all in-flight auto/manual announcement sequences so nothing resumes or repeats.
+ */
+export function stopCurrentAlertAudio(): void {
+  globalAlertSession++;
+  currentManualCancelToken++;
+  stopActiveAudioPrimitives();
 }
 
 interface ChimeNote {
@@ -1069,6 +1098,7 @@ export function speakGateOpeningSoonAnnouncement(
     }
 
     try {
+      const speakToken = activePlayToken;
       window.speechSynthesis.cancel();
 
       const text = `Perhatian. Informasi bagi para penumpang Kereta Feeder ${trainNo} tujuan Padalarang keberangkatan pukul ${departureTime.replace(':', ' lewat ')}. Pemeriksaan tiket dan boarding gate in akan dibuka dalam 2 menit, pada pukul ${checkingTime.replace(':', ' lewat ')} WIB. Mohon persiapkan tiket fisik atau e-ticket Anda.`;
@@ -1097,7 +1127,15 @@ export function speakGateOpeningSoonAnnouncement(
       // Watchdog timeout in case browser speech engine pauses or stalls
       setTimeout(done, 14000);
 
-      setTimeout(() => {
+      if (activeSpeechTimer !== null) {
+        clearTimeout(activeSpeechTimer);
+      }
+      activeSpeechTimer = setTimeout(() => {
+        activeSpeechTimer = null;
+        if (speakToken !== activePlayToken) {
+          done();
+          return;
+        }
         try {
           window.speechSynthesis.speak(utterance);
         } catch {
@@ -1125,6 +1163,7 @@ export function speakGateOpenedAnnouncement(
     }
 
     try {
+      const speakToken = activePlayToken;
       window.speechSynthesis.cancel();
 
       const text = `Perhatian. Pemeriksaan tiket dan boarding gate in untuk Kereta Feeder ${trainNo} tujuan Padalarang keberangkatan pukul ${departureTime.replace(':', ' lewat ')} kini telah dibuka. Para penumpang dipersilakan masuk melalui pintu gate dan menuju peron keberangkatan.`;
@@ -1152,7 +1191,15 @@ export function speakGateOpenedAnnouncement(
 
       setTimeout(done, 14000);
 
-      setTimeout(() => {
+      if (activeSpeechTimer !== null) {
+        clearTimeout(activeSpeechTimer);
+      }
+      activeSpeechTimer = setTimeout(() => {
+        activeSpeechTimer = null;
+        if (speakToken !== activePlayToken) {
+          done();
+          return;
+        }
         try {
           window.speechSynthesis.speak(utterance);
         } catch {
@@ -1181,6 +1228,7 @@ export function speakStationAnnouncement(
     }
 
     try {
+      const speakToken = activePlayToken;
       window.speechSynthesis.cancel(); // cancel any ongoing speech
 
       const text = `Perhatian. Panggilan terakhir untuk para penumpang Kereta Feeder ${trainNo} tujuan Padalarang keberangkatan pukul ${departureTime.replace(':', ' lewat ')}. Gate keberangkatan akan ditutup dalam ${Math.max(1, gateMinutesLeft)} menit. Silakan segera menuju gate keberangkatan.`;
@@ -1209,7 +1257,15 @@ export function speakStationAnnouncement(
       setTimeout(done, 14000);
 
       // Give small gap after chime
-      setTimeout(() => {
+      if (activeSpeechTimer !== null) {
+        clearTimeout(activeSpeechTimer);
+      }
+      activeSpeechTimer = setTimeout(() => {
+        activeSpeechTimer = null;
+        if (speakToken !== activePlayToken) {
+          done();
+          return;
+        }
         try {
           window.speechSynthesis.speak(utterance);
         } catch {
@@ -1286,7 +1342,7 @@ export function warmAudioUrl(audioUrl?: string | null): Promise<string | null> {
       if (isPinnedAudioUrl(trimmed)) {
         // Keep universal boarding audio permanently in RAM so it is never evicted
         const prevPinned = pinnedBlobCache.get(trimmed);
-        if (prevPinned && prevPinned !== blobUrl) {
+        if (prevPinned && prevPinned !== blobUrl && prevPinned !== activePlayingBlobUrl) {
           blobUrlToAudioKey.delete(prevPinned);
           try {
             URL.revokeObjectURL(prevPinned);
@@ -1299,10 +1355,16 @@ export function warmAudioUrl(audioUrl?: string | null): Promise<string | null> {
       }
 
       while (prefetchedBlobCache.size >= MAX_PREFETCHED_BLOBS) {
-        const oldestKey = prefetchedBlobCache.keys().next().value;
-        if (!oldestKey) break;
-        const oldestUrl = prefetchedBlobCache.get(oldestKey);
-        prefetchedBlobCache.delete(oldestKey);
+        let evictedKey: string | null = null;
+        for (const [k, v] of prefetchedBlobCache.entries()) {
+          if (v !== activePlayingBlobUrl) {
+            evictedKey = k;
+            break;
+          }
+        }
+        if (!evictedKey) break;
+        const oldestUrl = prefetchedBlobCache.get(evictedKey);
+        prefetchedBlobCache.delete(evictedKey);
         if (oldestUrl) {
           blobUrlToAudioKey.delete(oldestUrl);
           try {
@@ -1354,19 +1416,20 @@ export async function resolvePlayableAudioSrc(audioUrl: string): Promise<string>
 
 /**
  * Plays a custom recorded or uploaded audio track (MP3/data URL).
- * Returns true if successfully played, false if playback failed.
+ * Returns true if successfully played, false if playback failed before starting.
  */
 export async function playCustomAudio(audioUrl: string, volume = 0.8): Promise<boolean> {
   if (!audioUrl || typeof audioUrl !== 'string' || !audioUrl.trim()) {
     return false;
   }
 
-  stopCurrentAlertAudio();
+  stopActiveAudioPrimitives();
   const myPlayToken = ++activePlayToken;
   unlockAudio();
 
-  const audioKey = extractAudioKeyFromUrl(audioUrl.trim());
-  const playableSrc = await resolvePlayableAudioSrc(audioUrl.trim());
+  const trimmedUrl = audioUrl.trim();
+  const audioKey = extractAudioKeyFromUrl(trimmedUrl);
+  const playableSrc = await resolvePlayableAudioSrc(trimmedUrl);
   if (myPlayToken !== activePlayToken) {
     return false;
   }
@@ -1382,18 +1445,62 @@ export async function playCustomAudio(audioUrl: string, volume = 0.8): Promise<b
   const result = await new Promise<boolean>((resolve) => {
     let fallbackStarted = false;
     let settled = false;
+    let hasAudioProgressed = false;
+    let lastWatchdogCheckTime = 0;
     let watchdogTimer: ReturnType<typeof setTimeout> | null = null;
+    let currentAudio: HTMLAudioElement | null = null;
+    let currentDetachMeter: (() => void) | null = null;
+
     const clearWatchdog = () => {
       if (watchdogTimer !== null) {
         clearTimeout(watchdogTimer);
         watchdogTimer = null;
       }
     };
+
+    const cleanupLocalAudioListeners = () => {
+      if (currentAudio) {
+        currentAudio.removeEventListener('timeupdate', onTimeUpdate);
+        currentAudio.removeEventListener('loadedmetadata', onLoadedMetadata);
+      }
+    };
+
     const finish = (success: boolean) => {
       clearWatchdog();
+      cleanupLocalAudioListeners();
+      if (activePlayAbortCallback === abortActivePlay) {
+        activePlayAbortCallback = null;
+      }
+      if (activePlayingBlobUrl === playableSrc) {
+        activePlayingBlobUrl = null;
+      }
       if (!settled) {
         settled = true;
         resolve(success);
+      }
+    };
+
+    const abortActivePlay = () => {
+      finish(false);
+    };
+
+    activePlayAbortCallback = abortActivePlay;
+    if (playableSrc.startsWith('blob:')) {
+      activePlayingBlobUrl = playableSrc;
+    }
+
+    const onTimeUpdate = () => {
+      if (!currentAudio) return;
+      if (currentAudio.currentTime >= 1.5) {
+        hasAudioProgressed = true;
+      }
+    };
+
+    const onLoadedMetadata = () => {
+      if (!currentAudio || settled || myPlayToken !== activePlayToken) return;
+      if (Number.isFinite(currentAudio.duration) && currentAudio.duration > 0) {
+        const dynamicTimeoutMs = Math.max(90000, Math.ceil(currentAudio.duration * 1000) + 30000);
+        armWatchdog(dynamicTimeoutMs);
       }
     };
 
@@ -1404,15 +1511,39 @@ export async function playCustomAudio(audioUrl: string, volume = 0.8): Promise<b
           finish(false);
           return;
         }
-        console.warn('Audio playback stalled/timed out, trying Web Audio fallback');
-        if (activeAudioElement) {
+        // If audio is still actively progressing (e.g. long announcement MP3), extend watchdog instead of cutting & restarting!
+        if (
+          currentAudio &&
+          !currentAudio.paused &&
+          !currentAudio.ended &&
+          currentAudio.currentTime > lastWatchdogCheckTime + 0.5
+        ) {
+          lastWatchdogCheckTime = currentAudio.currentTime;
+          armWatchdog(30000);
+          return;
+        }
+
+        const alreadyPlayingMidway =
+          hasAudioProgressed || (currentAudio !== null && currentAudio.currentTime >= 1.5);
+
+        if (activeAudioElement === currentAudio) {
           releaseAudioElement(activeAudioElement);
           activeAudioElement = null;
         }
-        if (activeAudioMeterCleanup) {
-          activeAudioMeterCleanup();
-          activeAudioMeterCleanup = null;
+        if (currentDetachMeter) {
+          currentDetachMeter();
+          if (activeAudioMeterCleanup === currentDetachMeter) activeAudioMeterCleanup = null;
+          currentDetachMeter = null;
         }
+
+        // Never restart from 0:00 via Web Audio or TTS fallback if the announcement already played past the start
+        if (alreadyPlayingMidway) {
+          console.warn('Audio playback stalled mid-announcement; stopping cleanly without restarting from 0:00');
+          finish(true);
+          return;
+        }
+
+        console.warn('Audio playback failed to start in time, trying Web Audio fallback');
         if (!fallbackStarted) {
           void runWebAudioFallback();
         } else {
@@ -1428,7 +1559,9 @@ export async function playCustomAudio(audioUrl: string, volume = 0.8): Promise<b
       }
       fallbackStarted = true;
       clearWatchdog();
-      const webAudioSuccess = await playCustomAudioViaWebAudio(playableSrc, volume, myPlayToken, audioKey);
+      cleanupLocalAudioListeners();
+      const fallbackSrc = playableSrc.startsWith('blob:') ? trimmedUrl : playableSrc;
+      const webAudioSuccess = await playCustomAudioViaWebAudio(fallbackSrc, volume, myPlayToken, audioKey);
       finish(webAudioSuccess);
     };
 
@@ -1437,12 +1570,17 @@ export async function playCustomAudio(audioUrl: string, volume = 0.8): Promise<b
     try {
       const audio = new Audio();
       audio.preload = 'auto';
+      currentAudio = audio;
       const displayLabel = audioUrl.startsWith('data:')
         ? 'Audio MP3 Terunggah'
         : decodeURIComponent(audioUrl.split('/').pop()?.split('?')[0] || 'Audio MP3');
       const detachMeter = connectAudioElementToMeter(audio, volume, displayLabel, playableSrc, audioKey);
+      currentDetachMeter = detachMeter;
       activeAudioMeterCleanup = detachMeter;
       activeAudioElement = audio;
+
+      audio.addEventListener('timeupdate', onTimeUpdate);
+      audio.addEventListener('loadedmetadata', onLoadedMetadata);
 
       audio.onended = () => {
         if (activeAudioElement === audio) {
@@ -1450,22 +1588,32 @@ export async function playCustomAudio(audioUrl: string, volume = 0.8): Promise<b
         }
         detachMeter();
         if (activeAudioMeterCleanup === detachMeter) activeAudioMeterCleanup = null;
+        currentDetachMeter = null;
         releaseAudioElement(audio);
         finish(true);
       };
 
       audio.onerror = (e) => {
-        if (fallbackStarted || myPlayToken !== activePlayToken) {
+        if (fallbackStarted || settled || myPlayToken !== activePlayToken) {
           finish(false);
           return;
         }
-        console.warn('Audio element error, trying Web Audio API decoding fallback:', e);
+        const alreadyPlayingMidway = hasAudioProgressed || audio.currentTime >= 1.5;
         if (activeAudioElement === audio) {
           activeAudioElement = null;
         }
         detachMeter();
         if (activeAudioMeterCleanup === detachMeter) activeAudioMeterCleanup = null;
+        currentDetachMeter = null;
         releaseAudioElement(audio);
+
+        if (alreadyPlayingMidway) {
+          console.warn('Audio element error mid-announcement; stopping cleanly without restarting from 0:00:', e);
+          finish(true);
+          return;
+        }
+
+        console.warn('Audio element error before start, trying Web Audio API decoding fallback:', e);
         void runWebAudioFallback();
       };
 
@@ -1476,17 +1624,25 @@ export async function playCustomAudio(audioUrl: string, volume = 0.8): Promise<b
       const playPromise = audio.play();
       if (playPromise !== undefined) {
         playPromise.catch((err) => {
-          if (fallbackStarted || myPlayToken !== activePlayToken) {
+          if (fallbackStarted || settled || myPlayToken !== activePlayToken) {
             finish(false);
             return;
           }
-          console.warn('Audio play() rejected, trying Web Audio fallback:', err);
+          const alreadyPlayingMidway = hasAudioProgressed || audio.currentTime >= 1.5;
           if (activeAudioElement === audio) {
             activeAudioElement = null;
           }
           detachMeter();
           if (activeAudioMeterCleanup === detachMeter) activeAudioMeterCleanup = null;
+          currentDetachMeter = null;
           releaseAudioElement(audio);
+
+          if (alreadyPlayingMidway) {
+            finish(true);
+            return;
+          }
+
+          console.warn('Audio play() rejected, trying Web Audio fallback:', err);
           void runWebAudioFallback();
         });
       }
@@ -1533,9 +1689,34 @@ async function playCustomAudioViaWebAudio(
     }
 
     return new Promise<boolean>((resolve) => {
+      let settled = false;
+      let endMeter: (() => void) | null = null;
+      const finishBuffer = (success: boolean) => {
+        if (endMeter) {
+          const fn = endMeter;
+          endMeter = null;
+          try {
+            fn();
+          } catch {
+            // ignore
+          }
+        }
+        if (activePlayAbortCallback === abortBuffer) {
+          activePlayAbortCallback = null;
+        }
+        if (!settled) {
+          settled = true;
+          resolve(success);
+        }
+      };
+      const abortBuffer = () => {
+        finishBuffer(false);
+      };
+
       try {
         if (activeBufferSource) {
           try {
+            activeBufferSource.onended = null;
             activeBufferSource.stop();
             activeBufferSource.disconnect();
             activeBufferSource.buffer = null;
@@ -1596,23 +1777,24 @@ async function playCustomAudioViaWebAudio(
         gainNode.connect(getMeterAnalyserNode(ctx));
 
         activeBufferSource = source;
-        const endMeter = beginMeterSession(
+        activePlayAbortCallback = abortBuffer;
+        endMeter = beginMeterSession(
           'mp3_webaudio',
           decodeURIComponent(audioUrl.split('/').pop()?.split('?')[0] || 'Audio MP3')
         );
 
         source.onended = () => {
-          endMeter();
           if (activeBufferSource === source) {
             activeBufferSource = null;
           }
-          resolve(true);
+          const stillActive = expectedToken === undefined || expectedToken === activePlayToken;
+          finishBuffer(stillActive);
         };
 
         source.start(0);
       } catch (err) {
         console.warn('Web Audio buffer playback error:', err);
-        resolve(false);
+        finishBuffer(false);
       }
     });
   } catch (err) {
@@ -1634,8 +1816,8 @@ export async function triggerGateOpeningSoonAlert(
   customAudioUrl?: string,
   customAudioEnUrl?: string
 ): Promise<void> {
-  const sessionId = ++globalAlertSession;
   stopCurrentAlertAudio();
+  const sessionId = globalAlertSession;
 
   // Preload MP3 in parallel while opening station chime plays (2.1s)
   void warmAudioUrl(customAudioUrl);
@@ -1683,8 +1865,8 @@ export async function triggerGateOpenedAlert(
   customAudioUrl?: string,
   customAudioEnUrl?: string
 ): Promise<void> {
-  const sessionId = ++globalAlertSession;
   stopCurrentAlertAudio();
+  const sessionId = globalAlertSession;
 
   // Preload MP3 in parallel while opening station chime plays (2.1s)
   void warmAudioUrl(customAudioUrl);
@@ -1733,8 +1915,8 @@ export async function triggerApproachingDeadlineAlert(
   customAudioUrl?: string,
   customAudioEnUrl?: string
 ): Promise<void> {
-  const sessionId = ++globalAlertSession;
   stopCurrentAlertAudio();
+  const sessionId = globalAlertSession;
 
   // Preload MP3 in parallel while opening station chime plays (2.1s)
   void warmAudioUrl(customAudioUrl);
@@ -1788,8 +1970,8 @@ export async function triggerCustomMp3Alert(
     return false;
   }
 
-  const sessionId = ++globalAlertSession;
   stopCurrentAlertAudio();
+  const sessionId = globalAlertSession;
 
   // Preload MP3 in parallel while opening station chime plays (2.1s)
   void warmAudioUrl(customAudioUrl);
@@ -1839,10 +2021,9 @@ export type ManualAudioPhase = 'idle' | 'chime_start' | 'announcing' | 'chime_en
 let currentManualCancelToken = 0;
 
 /**
- * Membatalkan / menghentikan pemutaran audio manual yang sedang berlangsung.
+ * Membatalkan / menghentikan pemutaran audio manual (dan otomatis) yang sedang berlangsung.
  */
 export function cancelManualAnnouncement(): void {
-  currentManualCancelToken++;
   stopCurrentAlertAudio();
 }
 
@@ -1892,6 +2073,7 @@ export function speakManualScheduleAnnouncement(
     }
 
     try {
+      const speakToken = activePlayToken;
       window.speechSynthesis.cancel();
 
       const text = generateStationAnnouncementText(schedule, announcementType);
@@ -1919,7 +2101,15 @@ export function speakManualScheduleAnnouncement(
       // Watchdog timeout
       setTimeout(done, 18000);
 
-      setTimeout(() => {
+      if (activeSpeechTimer !== null) {
+        clearTimeout(activeSpeechTimer);
+      }
+      activeSpeechTimer = setTimeout(() => {
+        activeSpeechTimer = null;
+        if (speakToken !== activePlayToken) {
+          done();
+          return;
+        }
         try {
           window.speechSynthesis.speak(utterance);
         } catch {
@@ -2011,10 +2201,9 @@ export async function triggerManualScheduleAnnouncement(
   const includeChime = options?.includeChime !== false;
   const onPhaseChange = options?.onPhaseChange;
 
-  // Batalkan audio sebelumnya dan siapkan cancel token baru
-  currentManualCancelToken++;
-  const thisToken = currentManualCancelToken;
+  // Batalkan audio sebelumnya (baik auto maupun manual) lalu tangkap token baru
   stopCurrentAlertAudio();
+  const thisToken = currentManualCancelToken;
   unlockAudio();
 
   const isCancelled = () => thisToken !== currentManualCancelToken;

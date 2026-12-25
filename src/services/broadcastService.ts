@@ -178,6 +178,48 @@ export interface BroadcastStreamCallbacks {
   onConnectionChange?: (connected: boolean) => void;
 }
 
+const PROCESSED_BROADCAST_STORAGE_KEY = 'feeder_pids_processed_broadcast_ids';
+const processedBroadcastIds = new Set<string>();
+
+function loadPersistedBroadcastIds(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const raw = sessionStorage.getItem(PROCESSED_BROADCAST_STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      for (const id of parsed) {
+        if (typeof id === 'string' && id) {
+          processedBroadcastIds.add(id);
+        }
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function recordProcessedBroadcastId(commandId: string): void {
+  processedBroadcastIds.add(commandId);
+  while (processedBroadcastIds.size > 150) {
+    const oldest = processedBroadcastIds.values().next().value;
+    if (!oldest) break;
+    processedBroadcastIds.delete(oldest);
+  }
+  if (typeof window !== 'undefined') {
+    try {
+      sessionStorage.setItem(
+        PROCESSED_BROADCAST_STORAGE_KEY,
+        JSON.stringify(Array.from(processedBroadcastIds).slice(-100))
+      );
+    } catch {
+      // ignore storage errors
+    }
+  }
+}
+
+loadPersistedBroadcastIds();
+
 /**
  * Subscribes this device/tab to the real-time Server-Sent Events broadcast stream,
  * with automatic reconnection and fallback state reconciliation if SSE drops.
@@ -192,19 +234,22 @@ export function subscribeBroadcastStream(opts: BroadcastStreamCallbacks): () => 
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let fallbackPollTimer: ReturnType<typeof setInterval> | null = null;
   let isSseConnected = false;
-  const processedIds = new Set<string>();
 
-  const dispatchIfNew = (cmd: BroadcastCommand | null | undefined) => {
-    if (!cmd || !cmd.commandId || processedIds.has(cmd.commandId)) return;
+  const dispatchIfNew = (cmd: BroadcastCommand | null | undefined, maxPlayAgeMs?: number) => {
+    if (!cmd || !cmd.commandId || processedBroadcastIds.has(cmd.commandId)) return;
     const nowSynced = Date.now() + serverClockOffsetMs;
     if (typeof cmd.expiresAtMs === 'number' && cmd.expiresAtMs < nowSynced - 2000) {
       return;
     }
-    processedIds.add(cmd.commandId);
-    if (processedIds.size > 100) {
-      const oldest = processedIds.values().next().value;
-      if (oldest) processedIds.delete(oldest);
+    if (
+      maxPlayAgeMs !== undefined &&
+      cmd.action === 'play' &&
+      typeof cmd.issuedAtMs === 'number' &&
+      nowSynced - cmd.issuedAtMs > maxPlayAgeMs
+    ) {
+      return;
     }
+    recordProcessedBroadcastId(cmd.commandId);
     opts.onCommand(cmd);
   };
 
@@ -239,7 +284,8 @@ export function subscribeBroadcastStream(opts: BroadcastStreamCallbacks): () => 
             opts.onPresence?.(data.summary);
           }
           if (data.lastCommand) {
-            dispatchIfNew(data.lastCommand);
+            // Only accept recently-issued play commands over fallback polling to prevent mid-playback restarts
+            dispatchIfNew(data.lastCommand, 5000);
           }
         })
         .catch(() => {});
@@ -275,12 +321,8 @@ export function subscribeBroadcastStream(opts: BroadcastStreamCallbacks): () => 
             opts.onPresence?.(data.summary);
           }
           // Only trigger an active broadcast on reconnect if it was issued very recently (< 4s ago)
-          if (
-            data?.lastCommand &&
-            typeof data.lastCommand.issuedAtMs === 'number' &&
-            Date.now() + serverClockOffsetMs - data.lastCommand.issuedAtMs < 4000
-          ) {
-            dispatchIfNew(data.lastCommand);
+          if (data?.lastCommand) {
+            dispatchIfNew(data.lastCommand, 4000);
           }
         } catch {
           // ignore malformed payload

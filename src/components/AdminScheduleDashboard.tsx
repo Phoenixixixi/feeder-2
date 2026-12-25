@@ -499,13 +499,16 @@ export const AdminScheduleDashboard: React.FC<AdminScheduleDashboardProps> = ({
   const [selectedAnnounceType, setSelectedAnnounceType] = useState<Record<string, ManualAnnouncementType>>({});
   const [audioFilterMode, setAudioFilterMode] = useState<Record<string, 'all' | 'schedule' | 'file'>>({});
 
-  // Cleanup pemutaran audio saat berpindah halaman/unmount
+  const audioElementRef = useRef<HTMLAudioElement | null>(null);
+  audioElementRef.current = audioElement;
+
+  // Cleanup pemutaran audio hanya saat berpindah halaman/unmount (bukan saat preview audio berubah)
   useEffect(() => {
     return () => {
       cancelManualAnnouncement();
-      releasePreviewAudio(audioElement);
+      releasePreviewAudio(audioElementRef.current);
     };
-  }, [audioElement]);
+  }, []);
 
   // Sync internal schedules whenever parent schedules prop changes
   useEffect(() => {

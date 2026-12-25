@@ -23,6 +23,7 @@ import {
   evaluateTrainStatus,
   ComputedTrainInfo,
   getCustomAlertTriggerTime,
+  getTrainGateTimes,
 } from './utils/scheduleRules';
 import {
   triggerGateOpeningSoonAlert,
@@ -313,6 +314,7 @@ export default function App() {
 
   // Set to keep track of announced trains to prevent duplicate audio triggers
   const announcedTrainsRef = useRef<Set<string>>(new Set());
+  const handledBroadcastIdsRef = useRef<Set<string>>(new Set());
   const autoAnnounceDispatchIdRef = useRef<number>(0);
   const tabInstanceIdRef = useRef<string>(`tab_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`);
 
@@ -321,18 +323,23 @@ export default function App() {
 
   useEffect(() => {
     if (activeTab !== 'pids') return;
-    const beat = () => {
+    let lastBeatAt = 0;
+    const beat = (force = false) => {
+      const now = Date.now();
+      if (!force && now - lastBeatAt < 2000) return;
+      lastBeatAt = now;
       try {
         localStorage.setItem(
           PIDS_DISPLAY_HEARTBEAT_KEY,
-          JSON.stringify({ tabId: tabInstanceIdRef.current, ts: Date.now() })
+          JSON.stringify({ tabId: tabInstanceIdRef.current, ts: now })
         );
       } catch {
         // ignore
       }
     };
-    beat();
-    const t = setInterval(beat, 2500);
+    beat(true);
+    // Use Web Worker precision ticker so Chrome/Edge background tab throttling never expires the '/' heartbeat
+    const stopBeatTicker = startPrecisionClockTicker(() => beat(false));
     const onUnload = () => {
       try {
         const raw = localStorage.getItem(PIDS_DISPLAY_HEARTBEAT_KEY);
@@ -345,7 +352,7 @@ export default function App() {
     };
     window.addEventListener('beforeunload', onUnload);
     return () => {
-      clearInterval(t);
+      stopBeatTicker();
       window.removeEventListener('beforeunload', onUnload);
       onUnload();
     };
@@ -357,7 +364,7 @@ export default function App() {
       const raw = localStorage.getItem(PIDS_DISPLAY_HEARTBEAT_KEY);
       if (!raw) return false;
       const parsed = JSON.parse(raw) as { tabId?: string; ts?: number };
-      return Boolean(parsed?.ts && Date.now() - parsed.ts < 6500 && parsed.tabId !== tabInstanceIdRef.current);
+      return Boolean(parsed?.ts && Date.now() - parsed.ts < 10000 && parsed.tabId !== tabInstanceIdRef.current);
     } catch {
       return false;
     }
@@ -375,7 +382,9 @@ export default function App() {
       const raw = localStorage.getItem(storageKey);
       if (raw) {
         const parsed = JSON.parse(raw) as { tabId?: string; ts?: number };
-        if (parsed?.ts && now - parsed.ts < 90000 && parsed.tabId !== tabInstanceIdRef.current) {
+        // Lock TTL (5 minutes) strictly exceeds the 120s PRE_OPEN / CLOSING_SOON windows
+        // and blocks duplicates from BOTH other tabs and the same tab.
+        if (parsed?.ts && now - parsed.ts < 5 * 60 * 1000) {
           return false;
         }
       }
@@ -559,6 +568,9 @@ export default function App() {
     const accountName = appSettings?.soundAccountName || 'Akun Utama (Default)';
 
     const claimBroadcastTabLock = (commandId: string): boolean => {
+      if (handledBroadcastIdsRef.current.has(commandId)) {
+        return false;
+      }
       // Prevent echo ONLY when '/' and '/admin' are both open in the SAME browser on the SAME laptop.
       // Separate laptops/TVs each have their own localStorage, so every device plays simultaneously.
       if (isAnotherPidsTabAliveInBrowser()) {
@@ -566,16 +578,36 @@ export default function App() {
       }
       try {
         const key = `feeder_pids_broadcast_lock_${commandId}`;
+        const now = Date.now();
         const raw = localStorage.getItem(key);
         if (raw) {
           const parsed = JSON.parse(raw) as { tabId?: string; ts?: number };
-          if (parsed?.ts && Date.now() - parsed.ts < 30000 && parsed.tabId !== tabInstanceIdRef.current) {
+          if (parsed?.ts && now - parsed.ts < 60000) {
             return false;
           }
         }
-        localStorage.setItem(key, JSON.stringify({ tabId: tabInstanceIdRef.current, ts: Date.now() }));
+        localStorage.setItem(key, JSON.stringify({ tabId: tabInstanceIdRef.current, ts: now }));
+        handledBroadcastIdsRef.current.add(commandId);
+        if (handledBroadcastIdsRef.current.size > 150) {
+          const oldest = handledBroadcastIdsRef.current.values().next().value;
+          if (oldest) handledBroadcastIdsRef.current.delete(oldest);
+        }
+        for (let i = localStorage.length - 1; i >= 0; i--) {
+          const k = localStorage.key(i);
+          if (k && k.startsWith('feeder_pids_broadcast_lock_') && k !== key) {
+            try {
+              const old = JSON.parse(localStorage.getItem(k) || '{}') as { ts?: number };
+              if (!old?.ts || now - old.ts > 10 * 60 * 1000) {
+                localStorage.removeItem(k);
+              }
+            } catch {
+              localStorage.removeItem(k);
+            }
+          }
+        }
         return true;
       } catch {
+        handledBroadcastIdsRef.current.add(commandId);
         return true;
       }
     };
@@ -746,10 +778,16 @@ export default function App() {
     // so a newly opened laptop/TV can never blast audio with an unsynced fallback volume.
     if (!isDbConnected || !isSettingsLoaded) return;
 
+    const dateKey = `${currentTime.getFullYear()}-${String(currentTime.getMonth() + 1).padStart(2, '0')}-${String(
+      currentTime.getDate()
+    ).padStart(2, '0')}`;
+
     computedSchedules.forEach((item) => {
+      const { checkingMinutes, closeGateMinutes } = getTrainGateTimes(item.effectiveDepartureTime);
+
       // Phase 1: Voice announcement saat 2 menit akan dibuka
       if (item.isGateOpeningSoon && item.status === 'GATE_OPENING_SOON') {
-        const preOpenKey = `PRE_OPEN-${item.schedule.whooshTrainNo}-${item.checkingStartTime}`;
+        const preOpenKey = `${dateKey}-PRE_OPEN-${item.schedule.whooshTrainNo}-${item.checkingStartTime}`;
 
         if (!announcedTrainsRef.current.has(preOpenKey)) {
           announcedTrainsRef.current.add(preOpenKey);
@@ -796,7 +834,7 @@ export default function App() {
 
       // Phase 2: Voice announcement saat gate in resmi dibuka
       if (item.isGateJustOpened && (item.status === 'CHECKING' || item.status === 'GATE_CLOSING_SOON')) {
-        const gateOpenedKey = `GATE_OPENED-${item.schedule.whooshTrainNo}-${item.checkingStartTime}`;
+        const gateOpenedKey = `${dateKey}-GATE_OPENED-${item.schedule.whooshTrainNo}-${item.checkingStartTime}`;
 
         if (!announcedTrainsRef.current.has(gateOpenedKey)) {
           announcedTrainsRef.current.add(gateOpenedKey);
@@ -846,19 +884,19 @@ export default function App() {
       }
 
       // Phase 3: Voice announcement saat mendekati batas akhir tutup gate (Panggilan terakhir)
-      const hasCustomCloseGate2mAudio = (item.schedule.customAudioAlerts || []).some(
-        (ca) =>
-          ca.enabled !== false &&
-          ca.relativeTo === 'close_gate' &&
-          ca.offsetMinutes === 2 &&
-          Boolean(ca.audioUrl || ca.audioFileName || ca.audioEnUrl || ca.audioEnFileName)
-      );
+      // Also covers equivalent custom triggers (e.g. close_gate - 2m OR departure - 7m) so both never double-fire
+      const hasCustomCloseGate2mAudio = (item.schedule.customAudioAlerts || []).some((ca) => {
+        if (ca.enabled === false) return false;
+        if (!Boolean(ca.audioUrl || ca.audioFileName || ca.audioEnUrl || ca.audioEnFileName)) return false;
+        const { triggerMinutes } = getCustomAlertTriggerTime(item.effectiveDepartureTime, ca);
+        return triggerMinutes === closeGateMinutes - 2;
+      });
       if (
         item.isApproachingDeadline &&
         (item.status === 'GATE_CLOSING_SOON' || item.status === 'DELAYED') &&
         !hasCustomCloseGate2mAudio
       ) {
-        const closingKey = `CLOSING-${item.schedule.whooshTrainNo}-${item.closeGateTime}`;
+        const closingKey = `${dateKey}-CLOSING-${item.schedule.whooshTrainNo}-${item.closeGateTime}`;
 
         if (!announcedTrainsRef.current.has(closingKey)) {
           announcedTrainsRef.current.add(closingKey);
@@ -899,7 +937,7 @@ export default function App() {
 
       // Phase 3b: Visual animation saat gate in resmi ditutup (5 menit sebelum berangkat, 8s)
       if (item.status === 'GATE_CLOSED') {
-        const closedKey = `GATE_CLOSED-${item.schedule.whooshTrainNo}-${item.closeGateTime}`;
+        const closedKey = `${dateKey}-GATE_CLOSED-${item.schedule.whooshTrainNo}-${item.closeGateTime}`;
         if (!announcedTrainsRef.current.has(closedKey)) {
           announcedTrainsRef.current.add(closedKey);
           if (gateAnimationEnabled) {
@@ -919,15 +957,15 @@ export default function App() {
         item.schedule.customAudioAlerts.forEach((customAlert) => {
           if (customAlert.enabled === false) return;
 
-          // Prevent conflict if custom alert has the exact same trigger as standard pre_open slot (2 min before gate open)
-          if (customAlert.relativeTo === 'gate_open' && customAlert.offsetMinutes === 2 && item.isGateOpeningSoon) {
-            return;
-          }
-
           const { triggerMinutes, triggerTimeStr } = getCustomAlertTriggerTime(
             item.effectiveDepartureTime,
             customAlert
           );
+
+          // Prevent conflict if custom alert triggers at the exact same minute as standard pre_open slot (2 min before gate open)
+          if (triggerMinutes === checkingMinutes - 2 && item.isGateOpeningSoon) {
+            return;
+          }
 
           const currentTotalSec =
             currentTime.getHours() * 3600 +
@@ -938,7 +976,7 @@ export default function App() {
 
           // Pemicu aktif ketika jam sistem memasuki menit yang dikonfigurasi (selang 0-59 detik)
           if (diffSec >= 0 && diffSec < 60) {
-            const customKey = `CUSTOM-${customAlert.id}-${item.schedule.whooshTrainNo}-${triggerTimeStr}`;
+            const customKey = `${dateKey}-CUSTOM-${customAlert.id}-${item.schedule.whooshTrainNo}-${triggerTimeStr}`;
 
             if (!announcedTrainsRef.current.has(customKey)) {
               announcedTrainsRef.current.add(customKey);
