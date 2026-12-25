@@ -4,6 +4,7 @@
  * Designed for full cross-browser compatibility (Chrome, Safari, Firefox, Edge, Opera, iOS/Android).
  */
 import { FeederSchedule } from '../data/scheduleData';
+import { pauseBgmForAnnouncement, releaseBgmFromAnnouncement } from './bgmPlayer';
 
 let audioCtx: AudioContext | null = null;
 let masterSafetyNode: DynamicsCompressorNode | null = null;
@@ -1427,22 +1428,28 @@ export async function playCustomAudio(audioUrl: string, volume = 0.8): Promise<b
   const myPlayToken = ++activePlayToken;
   unlockAudio();
 
-  const trimmedUrl = audioUrl.trim();
-  const audioKey = extractAudioKeyFromUrl(trimmedUrl);
-  const playableSrc = await resolvePlayableAudioSrc(trimmedUrl);
-  if (myPlayToken !== activePlayToken) {
-    return false;
-  }
-
-  if (meterSubscribers.size > 0) {
-    await ensureAudioContextReady();
+  const bgmLockId = await pauseBgmForAnnouncement('custom_audio');
+  try {
     if (myPlayToken !== activePlayToken) {
       return false;
     }
-  }
 
-  // Try HTMLAudioElement first
-  const result = await new Promise<boolean>((resolve) => {
+    const trimmedUrl = audioUrl.trim();
+    const audioKey = extractAudioKeyFromUrl(trimmedUrl);
+    const playableSrc = await resolvePlayableAudioSrc(trimmedUrl);
+    if (myPlayToken !== activePlayToken) {
+      return false;
+    }
+
+    if (meterSubscribers.size > 0) {
+      await ensureAudioContextReady();
+      if (myPlayToken !== activePlayToken) {
+        return false;
+      }
+    }
+
+    // Try HTMLAudioElement first
+    const result = await new Promise<boolean>((resolve) => {
     let fallbackStarted = false;
     let settled = false;
     let hasAudioProgressed = false;
@@ -1652,7 +1659,10 @@ export async function playCustomAudio(audioUrl: string, volume = 0.8): Promise<b
     }
   });
 
-  return result;
+    return result;
+  } finally {
+    releaseBgmFromAnnouncement(bgmLockId);
+  }
 }
 
 /**
@@ -1819,40 +1829,47 @@ export async function triggerGateOpeningSoonAlert(
   stopCurrentAlertAudio();
   const sessionId = globalAlertSession;
 
-  // Preload MP3 in parallel while opening station chime plays (2.1s)
+  // Preload MP3 in parallel while BGM fades out and opening chime plays
   void warmAudioUrl(customAudioUrl);
   void warmAudioUrl(customAudioEnUrl);
 
-  await playStationChime(volume);
-  if (sessionId !== globalAlertSession) return;
-
-  const hasCustomAudio = !!(customAudioUrl && typeof customAudioUrl === 'string' && customAudioUrl.trim() !== '');
-  const hasCustomAudioEn = !!(customAudioEnUrl && typeof customAudioEnUrl === 'string' && customAudioEnUrl.trim() !== '');
-
-  if (hasCustomAudio) {
-    const played = await playCustomAudio(customAudioUrl, volume);
+  const bgmLockId = await pauseBgmForAnnouncement('pre_open');
+  try {
     if (sessionId !== globalAlertSession) return;
-    if (!played) {
-      console.warn('Custom audio failed to play, falling back to voice announcement');
+
+    await playStationChime(volume);
+    if (sessionId !== globalAlertSession) return;
+
+    const hasCustomAudio = !!(customAudioUrl && typeof customAudioUrl === 'string' && customAudioUrl.trim() !== '');
+    const hasCustomAudioEn = !!(customAudioEnUrl && typeof customAudioEnUrl === 'string' && customAudioEnUrl.trim() !== '');
+
+    if (hasCustomAudio) {
+      const played = await playCustomAudio(customAudioUrl, volume);
+      if (sessionId !== globalAlertSession) return;
+      if (!played) {
+        console.warn('Custom audio failed to play, falling back to voice announcement');
+        await speakGateOpeningSoonAnnouncement(trainNo, checkingStartTime, departureTime);
+      }
+    } else {
       await speakGateOpeningSoonAnnouncement(trainNo, checkingStartTime, departureTime);
     }
-  } else {
-    await speakGateOpeningSoonAnnouncement(trainNo, checkingStartTime, departureTime);
-  }
-  if (sessionId !== globalAlertSession) return;
-
-  // If English MP3 is available, play it after a 1.5 second pause (Indonesian first -> 1.5s -> English)
-  if (hasCustomAudioEn) {
-    await new Promise((r) => setTimeout(r, 1500));
     if (sessionId !== globalAlertSession) return;
-    await playCustomAudio(customAudioEnUrl, volume);
-  }
-  if (sessionId !== globalAlertSession) return;
 
-  // Bell chime penutup di akhir suara
-  await new Promise((r) => setTimeout(r, 400));
-  if (sessionId !== globalAlertSession) return;
-  await playStationClosingChime(volume);
+    // If English MP3 is available, play it after a 1.5 second pause (Indonesian first -> 1.5s -> English)
+    if (hasCustomAudioEn) {
+      await new Promise((r) => setTimeout(r, 1500));
+      if (sessionId !== globalAlertSession) return;
+      await playCustomAudio(customAudioEnUrl, volume);
+    }
+    if (sessionId !== globalAlertSession) return;
+
+    // Bell chime penutup di akhir suara
+    await new Promise((r) => setTimeout(r, 400));
+    if (sessionId !== globalAlertSession) return;
+    await playStationClosingChime(volume);
+  } finally {
+    releaseBgmFromAnnouncement(bgmLockId);
+  }
 }
 
 /**
@@ -1868,40 +1885,47 @@ export async function triggerGateOpenedAlert(
   stopCurrentAlertAudio();
   const sessionId = globalAlertSession;
 
-  // Preload MP3 in parallel while opening station chime plays (2.1s)
+  // Preload MP3 in parallel while BGM fades out and opening chime plays
   void warmAudioUrl(customAudioUrl);
   void warmAudioUrl(customAudioEnUrl);
 
-  await playStationChime(volume);
-  if (sessionId !== globalAlertSession) return;
-
-  const hasCustomAudio = !!(customAudioUrl && typeof customAudioUrl === 'string' && customAudioUrl.trim() !== '');
-  const hasCustomAudioEn = !!(customAudioEnUrl && typeof customAudioEnUrl === 'string' && customAudioEnUrl.trim() !== '');
-
-  if (hasCustomAudio) {
-    const played = await playCustomAudio(customAudioUrl, volume);
+  const bgmLockId = await pauseBgmForAnnouncement('gate_opened');
+  try {
     if (sessionId !== globalAlertSession) return;
-    if (!played) {
-      console.warn('Custom audio failed to play, falling back to voice announcement');
+
+    await playStationChime(volume);
+    if (sessionId !== globalAlertSession) return;
+
+    const hasCustomAudio = !!(customAudioUrl && typeof customAudioUrl === 'string' && customAudioUrl.trim() !== '');
+    const hasCustomAudioEn = !!(customAudioEnUrl && typeof customAudioEnUrl === 'string' && customAudioEnUrl.trim() !== '');
+
+    if (hasCustomAudio) {
+      const played = await playCustomAudio(customAudioUrl, volume);
+      if (sessionId !== globalAlertSession) return;
+      if (!played) {
+        console.warn('Custom audio failed to play, falling back to voice announcement');
+        await speakGateOpenedAnnouncement(trainNo, departureTime);
+      }
+    } else {
       await speakGateOpenedAnnouncement(trainNo, departureTime);
     }
-  } else {
-    await speakGateOpenedAnnouncement(trainNo, departureTime);
-  }
-  if (sessionId !== globalAlertSession) return;
-
-  // If English MP3 is available, play it after a 1.5 second pause (Indonesian first -> 1.5s -> English)
-  if (hasCustomAudioEn) {
-    await new Promise((r) => setTimeout(r, 1500));
     if (sessionId !== globalAlertSession) return;
-    await playCustomAudio(customAudioEnUrl, volume);
-  }
-  if (sessionId !== globalAlertSession) return;
 
-  // Bell chime penutup di akhir suara
-  await new Promise((r) => setTimeout(r, 400));
-  if (sessionId !== globalAlertSession) return;
-  await playStationClosingChime(volume);
+    // If English MP3 is available, play it after a 1.5 second pause (Indonesian first -> 1.5s -> English)
+    if (hasCustomAudioEn) {
+      await new Promise((r) => setTimeout(r, 1500));
+      if (sessionId !== globalAlertSession) return;
+      await playCustomAudio(customAudioEnUrl, volume);
+    }
+    if (sessionId !== globalAlertSession) return;
+
+    // Bell chime penutup di akhir suara
+    await new Promise((r) => setTimeout(r, 400));
+    if (sessionId !== globalAlertSession) return;
+    await playStationClosingChime(volume);
+  } finally {
+    releaseBgmFromAnnouncement(bgmLockId);
+  }
 }
 
 /**
@@ -1918,40 +1942,47 @@ export async function triggerApproachingDeadlineAlert(
   stopCurrentAlertAudio();
   const sessionId = globalAlertSession;
 
-  // Preload MP3 in parallel while opening station chime plays (2.1s)
+  // Preload MP3 in parallel while BGM fades out and opening chime plays
   void warmAudioUrl(customAudioUrl);
   void warmAudioUrl(customAudioEnUrl);
 
-  await playStationChime(volume);
-  if (sessionId !== globalAlertSession) return;
-
-  const hasCustomAudio = !!(customAudioUrl && typeof customAudioUrl === 'string' && customAudioUrl.trim() !== '');
-  const hasCustomAudioEn = !!(customAudioEnUrl && typeof customAudioEnUrl === 'string' && customAudioEnUrl.trim() !== '');
-
-  if (hasCustomAudio) {
-    const played = await playCustomAudio(customAudioUrl, volume);
+  const bgmLockId = await pauseBgmForAnnouncement('closing_soon');
+  try {
     if (sessionId !== globalAlertSession) return;
-    if (!played) {
-      console.warn('Custom audio failed to play, falling back to voice announcement');
+
+    await playStationChime(volume);
+    if (sessionId !== globalAlertSession) return;
+
+    const hasCustomAudio = !!(customAudioUrl && typeof customAudioUrl === 'string' && customAudioUrl.trim() !== '');
+    const hasCustomAudioEn = !!(customAudioEnUrl && typeof customAudioEnUrl === 'string' && customAudioEnUrl.trim() !== '');
+
+    if (hasCustomAudio) {
+      const played = await playCustomAudio(customAudioUrl, volume);
+      if (sessionId !== globalAlertSession) return;
+      if (!played) {
+        console.warn('Custom audio failed to play, falling back to voice announcement');
+        await speakStationAnnouncement(trainNo, departureTime, minutesLeft);
+      }
+    } else {
       await speakStationAnnouncement(trainNo, departureTime, minutesLeft);
     }
-  } else {
-    await speakStationAnnouncement(trainNo, departureTime, minutesLeft);
-  }
-  if (sessionId !== globalAlertSession) return;
-
-  // If English MP3 is available, play it after a 1.5 second pause (Indonesian first -> 1.5s -> English)
-  if (hasCustomAudioEn) {
-    await new Promise((r) => setTimeout(r, 1500));
     if (sessionId !== globalAlertSession) return;
-    await playCustomAudio(customAudioEnUrl, volume);
-  }
-  if (sessionId !== globalAlertSession) return;
 
-  // Bell chime penutup di akhir suara
-  await new Promise((r) => setTimeout(r, 400));
-  if (sessionId !== globalAlertSession) return;
-  await playStationClosingChime(volume);
+    // If English MP3 is available, play it after a 1.5 second pause (Indonesian first -> 1.5s -> English)
+    if (hasCustomAudioEn) {
+      await new Promise((r) => setTimeout(r, 1500));
+      if (sessionId !== globalAlertSession) return;
+      await playCustomAudio(customAudioEnUrl, volume);
+    }
+    if (sessionId !== globalAlertSession) return;
+
+    // Bell chime penutup di akhir suara
+    await new Promise((r) => setTimeout(r, 400));
+    if (sessionId !== globalAlertSession) return;
+    await playStationClosingChime(volume);
+  } finally {
+    releaseBgmFromAnnouncement(bgmLockId);
+  }
 }
 
 /**
@@ -1973,35 +2004,42 @@ export async function triggerCustomMp3Alert(
   stopCurrentAlertAudio();
   const sessionId = globalAlertSession;
 
-  // Preload MP3 in parallel while opening station chime plays (2.1s)
+  // Preload MP3 in parallel while BGM fades out and opening chime plays
   void warmAudioUrl(customAudioUrl);
   void warmAudioUrl(customAudioEnUrl);
 
-  await playStationChime(volume);
-  if (sessionId !== globalAlertSession) return false;
-
-  let played = false;
-
-  if (hasId) {
-    played = await playCustomAudio(customAudioUrl, volume);
+  const bgmLockId = await pauseBgmForAnnouncement('custom_mp3');
+  try {
     if (sessionId !== globalAlertSession) return false;
-  }
 
-  if (hasEn) {
+    await playStationChime(volume);
+    if (sessionId !== globalAlertSession) return false;
+
+    let played = false;
+
     if (hasId) {
-      // Jeda 1.5 detik setelah audio Indonesia selesai sebelum audio Inggris diputar
-      await new Promise((r) => setTimeout(r, 1500));
+      played = await playCustomAudio(customAudioUrl, volume);
       if (sessionId !== globalAlertSession) return false;
     }
-    const playedEn = await playCustomAudio(customAudioEnUrl, volume);
-    if (sessionId !== globalAlertSession) return false;
-    played = played || playedEn;
-  }
 
-  await new Promise((r) => setTimeout(r, 400));
-  if (sessionId !== globalAlertSession) return false;
-  await playStationClosingChime(volume);
-  return played;
+    if (hasEn) {
+      if (hasId) {
+        // Jeda 1.5 detik setelah audio Indonesia selesai sebelum audio Inggris diputar
+        await new Promise((r) => setTimeout(r, 1500));
+        if (sessionId !== globalAlertSession) return false;
+      }
+      const playedEn = await playCustomAudio(customAudioEnUrl, volume);
+      if (sessionId !== globalAlertSession) return false;
+      played = played || playedEn;
+    }
+
+    await new Promise((r) => setTimeout(r, 400));
+    if (sessionId !== globalAlertSession) return false;
+    await playStationClosingChime(volume);
+    return played;
+  } finally {
+    releaseBgmFromAnnouncement(bgmLockId);
+  }
 }
 
 export type ManualAnnouncementType =
@@ -2207,6 +2245,7 @@ export async function triggerManualScheduleAnnouncement(
   unlockAudio();
 
   const isCancelled = () => thisToken !== currentManualCancelToken;
+  let bgmLockId: string | null = null;
 
   try {
     let slotName: string = announcementType;
@@ -2234,9 +2273,15 @@ export async function triggerManualScheduleAnnouncement(
         ? getScheduleAudioUrl(schedule, slotName, 'en')
         : undefined;
 
-    // Preload MP3 in parallel during opening bell chime + 400ms gap (~2.5s)
+    // Preload MP3 in parallel while BGM fades out and opening chime plays
     void warmAudioUrl(audioUrlId);
     void warmAudioUrl(audioUrlEn);
+
+    bgmLockId = await pauseBgmForAnnouncement('manual');
+    if (isCancelled()) {
+      onPhaseChange?.('idle');
+      return false;
+    }
 
     // ----------------------------------------------------
     // TAHAP 1: BELL CHIME STASIUN PEMBUKA
@@ -2322,6 +2367,8 @@ export async function triggerManualScheduleAnnouncement(
     console.warn('Error in triggerManualScheduleAnnouncement:', err);
     onPhaseChange?.('idle');
     return false;
+  } finally {
+    releaseBgmFromAnnouncement(bgmLockId);
   }
 }
 

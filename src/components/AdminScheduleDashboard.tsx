@@ -47,6 +47,7 @@ import { DelayModal } from './DelayModal';
 import { AdminAudioDecibelMonitor } from './AdminAudioDecibelMonitor';
 import { AdminSegmentDuckingPanel } from './AdminSegmentDuckingPanel';
 import { AdminSoundAccountsPanel } from './AdminSoundAccountsPanel';
+import { AdminBackgroundMusicPanel } from './AdminBackgroundMusicPanel';
 import {
   AudioSegmentDuckingRule,
   connectAudioElementToMeter,
@@ -2868,6 +2869,9 @@ export const AdminScheduleDashboard: React.FC<AdminScheduleDashboardProps> = ({
               </div>
             </div>
           </div>
+
+          {/* Musik Latar Stasiun (BGM MP3 Looping + Auto Fade-Out / Fade-In saat Announce) */}
+          <AdminBackgroundMusicPanel appSettings={appSettings} />
 
           {/* Eksekusi Redaman Segmen per File Audio (3 Kategori Pengumuman) */}
           <AdminSegmentDuckingPanel

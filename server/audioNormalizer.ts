@@ -191,12 +191,15 @@ export async function normalizeExistingAudioFiles(
     const audioColl = database.collection('audio_files');
 
     const allMeta = await audioColl
-      .find({}, { projection: { _id: 1, key: 1, fileName: 1, aliasFor: 1, normalizedVersion: 1 } })
+      .find({}, { projection: { _id: 1, key: 1, slot: 1, fileName: 1, aliasFor: 1, normalizedVersion: 1 } })
       .toArray();
 
     const aliasParentIds = new Set<string>();
     const primaries: any[] = [];
     for (const doc of allMeta) {
+      if (doc.slot === 'bgm' || String(doc._id || doc.key || '').startsWith('bgm_')) {
+        continue;
+      }
       if (doc.aliasFor) {
         aliasParentIds.add(String(doc.aliasFor));
       } else {

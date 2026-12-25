@@ -791,10 +791,13 @@ app.post('/api/schedules/clear-audios', requireAdminAuth, async (req, res) => {
       }
     );
 
-    await audioColl.deleteMany({});
+    await audioColl.deleteMany({
+      slot: { $ne: 'bgm' },
+      _id: { $not: /^bgm_/ },
+    });
     await clearServerAudioCache();
     invalidateSchedulesResponseCache();
-    res.json({ success: true, message: 'All schedule audios cleared' });
+    res.json({ success: true, message: 'All schedule audios cleared (BGM playlist preserved)' });
   } catch (err: any) {
     res.status(500).json({ error: 'Failed to clear audios: ' + err.message });
   }
@@ -877,12 +880,114 @@ function sanitizeSegmentDuckingRules(raw: any) {
     });
 }
 
+function isValidHHMM(val: unknown): val is string {
+  return typeof val === 'string' && /^([01]\d|2[0-3]):([0-5]\d)$/.test(val.trim());
+}
+
+function sanitizeBgmTimeRanges(raw: unknown) {
+  if (!Array.isArray(raw)) return [];
+  const cleaned: Array<{
+    id: string;
+    startTime: string;
+    endTime: string;
+    label?: string;
+    enabled: boolean;
+  }> = [];
+  for (let i = 0; i < raw.length && cleaned.length < 24; i++) {
+    const r = raw[i];
+    if (!r || typeof r !== 'object') continue;
+    const startTime = typeof r.startTime === 'string' ? r.startTime.trim() : '';
+    const endTime = typeof r.endTime === 'string' ? r.endTime.trim() : '';
+    if (!isValidHHMM(startTime) || !isValidHHMM(endTime)) continue;
+    if (startTime === endTime) continue;
+    const id =
+      typeof r.id === 'string' && r.id.trim()
+        ? r.id.trim().slice(0, 80)
+        : `bgm_range_${i + 1}_${startTime.replace(':', '')}_${endTime.replace(':', '')}`;
+    const label = typeof r.label === 'string' && r.label.trim() ? r.label.trim().slice(0, 80) : undefined;
+    cleaned.push({
+      id,
+      startTime,
+      endTime,
+      ...(label ? { label } : {}),
+      enabled: r.enabled !== false,
+    });
+  }
+  return cleaned;
+}
+
+function sanitizeBgmTracks(raw: unknown) {
+  if (!Array.isArray(raw)) return [];
+  const seenKeys = new Set<string>();
+  const cleaned: Array<{
+    id: string;
+    audioKey: string;
+    fileName: string;
+    durationSec?: number;
+    order: number;
+    enabled: boolean;
+    updatedAt?: string;
+  }> = [];
+  for (let i = 0; i < raw.length && cleaned.length < 100; i++) {
+    const t = raw[i];
+    if (!t || typeof t !== 'object') continue;
+    const audioKey = typeof t.audioKey === 'string' ? t.audioKey.trim().slice(0, 120) : '';
+    if (!audioKey || seenKeys.has(audioKey)) continue;
+    seenKeys.add(audioKey);
+    const id =
+      typeof t.id === 'string' && t.id.trim() ? t.id.trim().slice(0, 120) : audioKey;
+    const fileName =
+      typeof t.fileName === 'string' && t.fileName.trim()
+        ? t.fileName.trim().slice(0, 180)
+        : `${audioKey}.mp3`;
+    const dur = Number(t.durationSec);
+    const updatedAt = typeof t.updatedAt === 'string' && t.updatedAt.trim() ? t.updatedAt.trim() : undefined;
+    cleaned.push({
+      id,
+      audioKey,
+      fileName,
+      ...(Number.isFinite(dur) && dur > 0 ? { durationSec: Number(dur.toFixed(1)) } : {}),
+      order: cleaned.length,
+      enabled: t.enabled !== false,
+      ...(updatedAt ? { updatedAt } : {}),
+    });
+  }
+  return cleaned;
+}
+
+function resolveGlobalBgmSettings(src: any) {
+  const scheduleMode = src?.bgmScheduleMode === 'time_ranges' ? 'time_ranges' : 'all_day';
+  const fadeOutMs = Number(src?.bgmFadeOutMs);
+  const fadeInMs = Number(src?.bgmFadeInMs);
+  const resumeDelayMs = Number(src?.bgmResumeDelayMs);
+  return {
+    bgmEnabled: src?.bgmEnabled === true,
+    bgmScheduleMode: scheduleMode as 'all_day' | 'time_ranges',
+    bgmTimeRanges: sanitizeBgmTimeRanges(src?.bgmTimeRanges),
+    bgmTracks: sanitizeBgmTracks(src?.bgmTracks),
+    bgmFadeOutMs: Number.isFinite(fadeOutMs)
+      ? Math.max(200, Math.min(5000, Math.round(fadeOutMs)))
+      : 1200,
+    bgmFadeInMs: Number.isFinite(fadeInMs)
+      ? Math.max(200, Math.min(6000, Math.round(fadeInMs)))
+      : 1500,
+    bgmResumeDelayMs: Number.isFinite(resumeDelayMs)
+      ? Math.max(0, Math.min(5000, Math.round(resumeDelayMs)))
+      : 500,
+    bgmShuffle: src?.bgmShuffle === true,
+  };
+}
+
 function resolveAudioSettings(src: any) {
   return {
     masterVolume:
       typeof src?.masterVolume === 'number' && Number.isFinite(src.masterVolume)
         ? Math.max(0.1, Math.min(1, Number(src.masterVolume.toFixed(2))))
         : 0.8,
+    bgmVolume:
+      typeof src?.bgmVolume === 'number' && Number.isFinite(src.bgmVolume)
+        ? Math.max(0.05, Math.min(1, Number(src.bgmVolume.toFixed(2))))
+        : 0.25,
     chimeVolumePercent:
       typeof src?.chimeVolumePercent === 'number' && Number.isFinite(src.chimeVolumePercent)
         ? Math.max(5, Math.min(100, Math.round(src.chimeVolumePercent)))
@@ -1295,9 +1400,16 @@ app.get('/api/settings', async (req, res) => {
       activeAccount && activeAccount.soundConfig ? activeAccount.soundConfig : settings;
 
     const baseRest = settings ? (({ _id, ...rest }) => rest)(settings) : { gateAnimationEnabled: false };
+    const resolvedBgm = resolveGlobalBgmSettings(baseRest);
+    const hydratedBgmTracks = resolvedBgm.bgmTracks.map((t) => ({
+      ...t,
+      streamUrl: buildAudioStreamUrl(t.audioKey, t.updatedAt),
+    }));
 
     res.json({
       ...baseRest,
+      ...resolvedBgm,
+      bgmTracks: hydratedBgmTracks,
       ...resolveAudioSettings(activeAudioSource),
       soundAccountId: String(activeAccount?._id || DEFAULT_SOUND_ACCOUNT_ID),
       soundAccountName: String(activeAccount?.name || 'Akun Utama (Default)'),
@@ -1359,11 +1471,52 @@ app.put('/api/settings', requireAdminAuth, async (req, res) => {
       globalUpdates.universalPreOpenEnFileName = updates.universalPreOpenEnFileName ?? null;
     }
 
+    // Global BGM (Musik Latar) configuration
+    if ('bgmEnabled' in updates) {
+      globalUpdates.bgmEnabled = Boolean(updates.bgmEnabled);
+    }
+    if ('bgmScheduleMode' in updates) {
+      globalUpdates.bgmScheduleMode = updates.bgmScheduleMode === 'time_ranges' ? 'time_ranges' : 'all_day';
+    }
+    if ('bgmTimeRanges' in updates) {
+      globalUpdates.bgmTimeRanges = sanitizeBgmTimeRanges(updates.bgmTimeRanges);
+    }
+    if ('bgmTracks' in updates) {
+      globalUpdates.bgmTracks = sanitizeBgmTracks(updates.bgmTracks);
+    }
+    if ('bgmFadeOutMs' in updates) {
+      const fOut = Number(updates.bgmFadeOutMs);
+      globalUpdates.bgmFadeOutMs = Number.isFinite(fOut)
+        ? Math.max(200, Math.min(5000, Math.round(fOut)))
+        : 1200;
+    }
+    if ('bgmFadeInMs' in updates) {
+      const fIn = Number(updates.bgmFadeInMs);
+      globalUpdates.bgmFadeInMs = Number.isFinite(fIn)
+        ? Math.max(200, Math.min(6000, Math.round(fIn)))
+        : 1500;
+    }
+    if ('bgmResumeDelayMs' in updates) {
+      const rDelay = Number(updates.bgmResumeDelayMs);
+      globalUpdates.bgmResumeDelayMs = Number.isFinite(rDelay)
+        ? Math.max(0, Math.min(5000, Math.round(rDelay)))
+        : 500;
+    }
+    if ('bgmShuffle' in updates) {
+      globalUpdates.bgmShuffle = Boolean(updates.bgmShuffle);
+    }
+
     if ('masterVolume' in updates) {
       const v = Number(updates.masterVolume);
       soundUpdates.masterVolume = Number.isFinite(v)
         ? Math.max(0.1, Math.min(1, Number(v.toFixed(2))))
         : 0.8;
+    }
+    if ('bgmVolume' in updates) {
+      const bv = Number(updates.bgmVolume);
+      soundUpdates.bgmVolume = Number.isFinite(bv)
+        ? Math.max(0.05, Math.min(1, Number(bv.toFixed(2))))
+        : 0.25;
     }
     if ('chimeVolumePercent' in updates) {
       const c = Number(updates.chimeVolumePercent);
@@ -1426,8 +1579,16 @@ app.put('/api/settings', requireAdminAuth, async (req, res) => {
     ]);
 
     const baseRest = updatedSettings ? (({ _id, ...rest }) => rest)(updatedSettings) : {};
+    const resolvedBgm = resolveGlobalBgmSettings(baseRest);
+    const hydratedBgmTracks = resolvedBgm.bgmTracks.map((t) => ({
+      ...t,
+      streamUrl: buildAudioStreamUrl(t.audioKey, t.updatedAt),
+    }));
+
     res.json({
       ...baseRest,
+      ...resolvedBgm,
+      bgmTracks: hydratedBgmTracks,
       ...resolveAudioSettings(updatedAccount?.soundConfig || baseRest),
       soundAccountId: targetAccountId,
       soundAccountName: String(updatedAccount?.name || 'Akun Utama (Default)'),
@@ -1448,6 +1609,11 @@ app.post('/api/audio', requireAdminAuth, async (req, res) => {
     }
     if (!aliasFor && (!dataUrl || typeof dataUrl !== 'string' || !dataUrl.startsWith('data:'))) {
       return res.status(400).json({ error: 'Valid audio data URL is required' });
+    }
+    if (!aliasFor && typeof dataUrl === 'string' && dataUrl.length > 15 * 1024 * 1024) {
+      return res.status(413).json({
+        error: 'Ukuran file audio terlalu besar (maksimal ~11 MB per file MP3 untuk penyimpanan database).',
+      });
     }
 
     const database = await getDb();
@@ -1756,12 +1922,15 @@ async function warmServerAudioCache(database: any): Promise<void> {
     try {
       const audioColl = database.collection('audio_files');
       const metas = await audioColl
-        .find({}, { projection: { _id: 1, key: 1, aliasFor: 1, updatedAt: 1 } })
+        .find({}, { projection: { _id: 1, key: 1, slot: 1, aliasFor: 1, updatedAt: 1 } })
         .toArray();
 
       const primaries: any[] = [];
       for (const m of metas) {
-        const k = m.key || m._id;
+        const k = String(m.key || m._id || '');
+        if (m.slot === 'bgm' || k.startsWith('bgm_')) {
+          continue;
+        }
         if (m.aliasFor) {
           serverAudioAliasMap.set(k, m.aliasFor);
         } else {

@@ -5,8 +5,30 @@ import type { AudioSegmentDuckingRule } from '../utils/audioAlert';
 export type AudioSlot = 'pre_open' | 'gate_open' | 'closing' | 'default';
 export type AudioLanguage = 'id' | 'en';
 
+export type BgmScheduleMode = 'all_day' | 'time_ranges';
+
+export interface BgmTimeRange {
+  id: string;
+  startTime: string; // "HH:mm"
+  endTime: string;   // "HH:mm"
+  label?: string;
+  enabled: boolean;
+}
+
+export interface BgmTrackItem {
+  id: string;
+  audioKey: string;
+  fileName: string;
+  streamUrl?: string;
+  durationSec?: number;
+  order: number;
+  enabled: boolean;
+  updatedAt?: string;
+}
+
 export interface SoundAccountAudioConfig {
   masterVolume: number;
+  bgmVolume?: number;
   chimeVolumePercent: number;
   tailDuckingEnabled: boolean;
   tailDuckingPercent: number;
@@ -28,6 +50,15 @@ export interface SoundConfigAccount {
 export interface AppSettings {
   gateAnimationEnabled: boolean;
   masterVolume?: number;
+  bgmVolume?: number;
+  bgmEnabled?: boolean;
+  bgmScheduleMode?: BgmScheduleMode;
+  bgmTimeRanges?: BgmTimeRange[];
+  bgmTracks?: BgmTrackItem[];
+  bgmFadeOutMs?: number;
+  bgmFadeInMs?: number;
+  bgmResumeDelayMs?: number;
+  bgmShuffle?: boolean;
   chimeVolumePercent?: number;
   tailDuckingEnabled?: boolean;
   tailDuckingPercent?: number;
@@ -90,6 +121,15 @@ const subscribers = new Set<(schedules: FeederSchedule[]) => void>();
 let inMemorySettings: AppSettings = {
   gateAnimationEnabled: false,
   masterVolume: 0.35,
+  bgmVolume: 0.25,
+  bgmEnabled: false,
+  bgmScheduleMode: 'all_day',
+  bgmTimeRanges: [],
+  bgmTracks: [],
+  bgmFadeOutMs: 1200,
+  bgmFadeInMs: 1500,
+  bgmResumeDelayMs: 500,
+  bgmShuffle: false,
   chimeVolumePercent: 20,
   tailDuckingEnabled: true,
   tailDuckingPercent: 10,
@@ -1233,12 +1273,54 @@ async function fetchAndSyncAppSettings(): Promise<AppSettings> {
       }
     }
 
+    const rawBgmTracks: BgmTrackItem[] = Array.isArray(data.bgmTracks)
+      ? data.bgmTracks
+          .filter((t: any) => t && typeof t.audioKey === 'string' && t.audioKey.trim())
+          .map((t: any, idx: number) => ({
+            id: String(t.id || t.audioKey),
+            audioKey: String(t.audioKey).trim(),
+            fileName: String(t.fileName || `${t.audioKey}.mp3`),
+            streamUrl:
+              typeof t.streamUrl === 'string' && t.streamUrl.trim()
+                ? t.streamUrl.trim()
+                : buildAudioStreamUrl(String(t.audioKey).trim(), t.updatedAt),
+            durationSec:
+              typeof t.durationSec === 'number' && Number.isFinite(t.durationSec) && t.durationSec > 0
+                ? t.durationSec
+                : undefined,
+            order: typeof t.order === 'number' ? t.order : idx,
+            enabled: t.enabled !== false,
+            updatedAt: typeof t.updatedAt === 'string' ? t.updatedAt : undefined,
+          }))
+      : [];
+
     inMemorySettings = {
       gateAnimationEnabled: data.gateAnimationEnabled === true,
       masterVolume:
         typeof data.masterVolume === 'number' && Number.isFinite(data.masterVolume)
           ? Math.max(0.1, Math.min(1, data.masterVolume))
           : 0.35,
+      bgmVolume:
+        typeof data.bgmVolume === 'number' && Number.isFinite(data.bgmVolume)
+          ? Math.max(0.05, Math.min(1, data.bgmVolume))
+          : 0.25,
+      bgmEnabled: data.bgmEnabled === true,
+      bgmScheduleMode: data.bgmScheduleMode === 'time_ranges' ? 'time_ranges' : 'all_day',
+      bgmTimeRanges: Array.isArray(data.bgmTimeRanges) ? data.bgmTimeRanges : [],
+      bgmTracks: rawBgmTracks,
+      bgmFadeOutMs:
+        typeof data.bgmFadeOutMs === 'number' && Number.isFinite(data.bgmFadeOutMs)
+          ? Math.max(200, Math.min(5000, Math.round(data.bgmFadeOutMs)))
+          : 1200,
+      bgmFadeInMs:
+        typeof data.bgmFadeInMs === 'number' && Number.isFinite(data.bgmFadeInMs)
+          ? Math.max(200, Math.min(6000, Math.round(data.bgmFadeInMs)))
+          : 1500,
+      bgmResumeDelayMs:
+        typeof data.bgmResumeDelayMs === 'number' && Number.isFinite(data.bgmResumeDelayMs)
+          ? Math.max(0, Math.min(5000, Math.round(data.bgmResumeDelayMs)))
+          : 500,
+      bgmShuffle: data.bgmShuffle === true,
       chimeVolumePercent:
         typeof data.chimeVolumePercent === 'number' && Number.isFinite(data.chimeVolumePercent)
           ? Math.max(5, Math.min(100, Math.round(data.chimeVolumePercent)))
@@ -1619,5 +1701,83 @@ export async function deleteUniversalPreOpenAudio(lang: AudioLanguage = 'id'): P
     });
   } catch (err) {
     console.warn('Could not update settings on delete:', err);
+  }
+}
+
+/**
+ * Uploads an MP3 file to MongoDB `audio_files` as a Background Music (BGM) track
+ * and appends it to the global `bgmTracks` playlist.
+ */
+export async function uploadBgmTrack(
+  dataUrl: string,
+  fileName: string,
+  durationSec?: number,
+  onProgress?: (percent: number, stepText: string) => void
+): Promise<BgmTrackItem> {
+  const now = new Date().toISOString();
+  const rand = Math.random().toString(36).slice(2, 7);
+  const audioKey = `bgm_${Date.now()}_${rand}`;
+  const cleanFileName = (fileName || `${audioKey}.mp3`).trim();
+
+  onProgress?.(15, `Mengunggah ${cleanFileName} ke MongoDB Atlas...`);
+  const uploadRes = await uploadAudioToMongo(
+    {
+      key: audioKey,
+      scheduleId: 'bgm',
+      slot: 'bgm',
+      lang: 'id',
+      fileName: cleanFileName,
+      dataUrl,
+    },
+    onProgress
+  );
+
+  const versionTs = uploadRes?.updatedAt || now;
+  const streamUrl = uploadRes?.streamUrl || buildAudioStreamUrl(audioKey, versionTs);
+
+  const currentTracks = Array.isArray(inMemorySettings.bgmTracks) ? [...inMemorySettings.bgmTracks] : [];
+  const newTrack: BgmTrackItem = {
+    id: audioKey,
+    audioKey,
+    fileName: cleanFileName,
+    streamUrl,
+    ...(typeof durationSec === 'number' && Number.isFinite(durationSec) && durationSec > 0
+      ? { durationSec: Number(durationSec.toFixed(1)) }
+      : {}),
+    order: currentTracks.length,
+    enabled: true,
+    updatedAt: versionTs,
+  };
+
+  const nextTracks = [...currentTracks, newTrack].map((t, idx) => ({ ...t, order: idx }));
+  onProgress?.(92, 'Menyimpan daftar playlist musik latar...');
+  await updateAppSetting({ bgmTracks: nextTracks });
+  onProgress?.(100, `${cleanFileName} berhasil ditambahkan!`);
+  return newTrack;
+}
+
+/**
+ * Deletes a Background Music (BGM) track from the global playlist and removes its binary from MongoDB.
+ */
+export async function deleteBgmTrack(trackId: string, audioKey?: string): Promise<void> {
+  const currentTracks = Array.isArray(inMemorySettings.bgmTracks) ? [...inMemorySettings.bgmTracks] : [];
+  const target = currentTracks.find((t) => t.id === trackId || (audioKey && t.audioKey === audioKey));
+  const keyToDelete = audioKey || target?.audioKey;
+
+  const nextTracks = currentTracks
+    .filter((t) => t.id !== trackId && (!keyToDelete || t.audioKey !== keyToDelete))
+    .map((t, idx) => ({ ...t, order: idx }));
+
+  await updateAppSetting({ bgmTracks: nextTracks });
+
+  if (keyToDelete) {
+    try {
+      audioMetaFetchedAt = 0;
+      await fetch(`/api/audio/${encodeURIComponent(keyToDelete)}`, {
+        method: 'DELETE',
+      });
+    } catch (err) {
+      console.warn(`Could not delete BGM audio ${keyToDelete} from MongoDB:`, err);
+    }
   }
 }

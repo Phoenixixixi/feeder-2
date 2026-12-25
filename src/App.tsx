@@ -42,6 +42,11 @@ import {
   setSegmentDuckingRules,
 } from './utils/audioAlert';
 import {
+  updateBgmConfig,
+  tickBgmSchedule,
+  stopBgmCompletely,
+} from './utils/bgmPlayer';
+import {
   subscribeBroadcastStream,
   startPrecisionClockTicker,
   getSyncedNowDate,
@@ -408,6 +413,54 @@ export default function App() {
       return true;
     }
   };
+
+  // Sync Background Music (BGM) configuration & independent volume to bgmPlayer
+  const lastBgmCanOwnRef = useRef<boolean | null>(null);
+  useEffect(() => {
+    if (!isSettingsLoaded || !appSettings) return;
+    const canOwn = activeTab === 'pids' || !isAnotherPidsTabAliveInBrowser();
+    lastBgmCanOwnRef.current = canOwn;
+    updateBgmConfig(
+      {
+        enabled: soundEnabled && appSettings.bgmEnabled === true,
+        volume:
+          typeof appSettings.bgmVolume === 'number' && Number.isFinite(appSettings.bgmVolume)
+            ? appSettings.bgmVolume
+            : 0.25,
+        scheduleMode: appSettings.bgmScheduleMode === 'time_ranges' ? 'time_ranges' : 'all_day',
+        timeRanges: Array.isArray(appSettings.bgmTimeRanges) ? appSettings.bgmTimeRanges : [],
+        tracks: Array.isArray(appSettings.bgmTracks) ? appSettings.bgmTracks : [],
+        fadeOutMs:
+          typeof appSettings.bgmFadeOutMs === 'number' ? appSettings.bgmFadeOutMs : 1200,
+        fadeInMs:
+          typeof appSettings.bgmFadeInMs === 'number' ? appSettings.bgmFadeInMs : 1500,
+        resumeDelayMs:
+          typeof appSettings.bgmResumeDelayMs === 'number' ? appSettings.bgmResumeDelayMs : 500,
+        shuffle: appSettings.bgmShuffle === true,
+        canOwnPlayback: canOwn,
+      },
+      currentTime
+    );
+  }, [isSettingsLoaded, appSettings, soundEnabled, activeTab]);
+
+  // Evaluate BGM time-range boundaries & cross-tab ownership on every server-synced 1s clock tick
+  useEffect(() => {
+    if (!isSettingsLoaded || !appSettings) return;
+    const canOwn = activeTab === 'pids' || !isAnotherPidsTabAliveInBrowser();
+    if (lastBgmCanOwnRef.current !== canOwn) {
+      lastBgmCanOwnRef.current = canOwn;
+      updateBgmConfig({ canOwnPlayback: canOwn }, currentTime);
+    } else {
+      tickBgmSchedule(currentTime);
+    }
+  }, [currentTime, isSettingsLoaded, appSettings, activeTab]);
+
+  // Clean up BGM player on App unmount
+  useEffect(() => {
+    return () => {
+      stopBgmCompletely();
+    };
+  }, []);
 
   // Listen to Auth State & verify 30-day Passport session with server
   useEffect(() => {
