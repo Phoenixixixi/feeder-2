@@ -1793,12 +1793,35 @@ async function playCustomAudioViaWebAudio(
           decodeURIComponent(audioUrl.split('/').pop()?.split('?')[0] || 'Audio MP3')
         );
 
+        const maxMs =
+          Number.isFinite(dur) && dur > 0 ? Math.max(15000, Math.ceil(dur * 1000) + 15000) : 90000;
+        const bufferWatchdog = setTimeout(() => {
+          if (activeBufferSource === source) {
+            try {
+              source.onended = null;
+              source.stop();
+              source.disconnect();
+            } catch {
+              // ignore
+            }
+            activeBufferSource = null;
+          }
+          finishBuffer(true);
+        }, maxMs);
+
+        const origFinish = finishBuffer;
+        const finishWithTimerClear = (ok: boolean) => {
+          clearTimeout(bufferWatchdog);
+          origFinish(ok);
+        };
+        activePlayAbortCallback = () => finishWithTimerClear(false);
+
         source.onended = () => {
           if (activeBufferSource === source) {
             activeBufferSource = null;
           }
           const stillActive = expectedToken === undefined || expectedToken === activePlayToken;
-          finishBuffer(stillActive);
+          finishWithTimerClear(stillActive);
         };
 
         source.start(0);

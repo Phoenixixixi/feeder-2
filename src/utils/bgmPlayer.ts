@@ -5,8 +5,9 @@
  * - Multi-track MP3 looping playlist (sequential or shuffle) using direct HTTP Range streaming (low RAM)
  * - Supports "all_day" (24h loop) or custom time ranges ("HH:mm" - "HH:mm", including overnight ranges)
  * - Independent volume control separate from announcement masterVolume
- * - Smooth fade-out & pause whenever an announcement starts, preserving track position
- * - Smooth fade-in resume after the announcement finishes + brief natural gap
+ * - Smooth wall-clock fade-out & pause whenever an announcement starts, preserving track position
+ * - Smooth wall-clock fade-in resume after the announcement finishes + brief natural gap
+ * - Self-healing stall/freeze/network-drop watchdog & missed-ended recovery for 24/7 operation without browser refresh
  * - Cross-tab ownership support so having both '/' and '/admin' open never plays duplicate BGM
  */
 
@@ -104,6 +105,10 @@ function clampMs(ms: number, min: number, max: number, fallback: number): number
   return Math.max(min, Math.min(max, Math.round(ms)));
 }
 
+const MAX_ANNOUNCEMENT_LOCK_AGE_MS = 5 * 60 * 1000; // Safety TTL so a leaked lock never silences BGM forever
+const STALL_DETECTION_MS = 10000; // Recover if currentTime fails to advance for 10s while unpaused
+const STARTUP_TIMEOUT_MS = 15000; // Recover if audio.play() hangs while buffering
+
 let config: BgmPlayerConfig = {
   enabled: false,
   volume: 0.25,
@@ -121,15 +126,24 @@ let lastEvalDate: Date = new Date();
 let bgmAudio: HTMLAudioElement | null = null;
 let currentTrackAudioKey: string | null = null;
 let currentTrackSrc: string | null = null;
+let savedResumeTimeSec = 0;
 let consecutiveErrors = 0;
+let stallRecoveryAttemptsOnTrack = 0;
+
+let playAttemptId = 0;
+let isStartingPlayback = false;
+let startupBeganAtMs = 0;
+let lastProgressTimeSec = -1;
+let lastProgressAtMs = 0;
 
 let fadeTimer: ReturnType<typeof setInterval> | null = null;
 let fadeGeneration = 0;
 let resumeDelayTimer: ReturnType<typeof setTimeout> | null = null;
 let errorSkipTimer: ReturnType<typeof setTimeout> | null = null;
 let autoplayUnlockRegistered = false;
+let lifecycleListenersRegistered = false;
 
-const activeAnnouncementLocks = new Set<string>();
+const activeAnnouncementLocks = new Map<string, number>();
 const stateSubscribers = new Set<(state: BgmRuntimeState) => void>();
 
 let runtimeState: BgmRuntimeState = {
@@ -154,6 +168,16 @@ function resolveTrackStreamUrl(track: BgmTrackItem): string {
   }
   const version = track.updatedAt ? `?v=${encodeURIComponent(track.updatedAt)}` : '';
   return `/api/audio/stream/${encodeURIComponent(track.audioKey)}${version}`;
+}
+
+function pruneExpiredAnnouncementLocks(): void {
+  if (activeAnnouncementLocks.size === 0) return;
+  const nowMs = Date.now();
+  for (const [lockId, acquiredAt] of activeAnnouncementLocks.entries()) {
+    if (nowMs - acquiredAt > MAX_ANNOUNCEMENT_LOCK_AGE_MS) {
+      activeAnnouncementLocks.delete(lockId);
+    }
+  }
 }
 
 function emitState(partial?: Partial<BgmRuntimeState>) {
@@ -217,8 +241,17 @@ function clearErrorSkipTimer() {
   }
 }
 
+function markProgress(currentTimeSec: number) {
+  lastProgressTimeSec = currentTimeSec;
+  lastProgressAtMs = Date.now();
+  if (Number.isFinite(currentTimeSec) && currentTimeSec > 0) {
+    savedResumeTimeSec = currentTimeSec;
+  }
+}
+
 /**
- * Smoothly ramps `audio.volume` from its current level to `targetVolume` over `durationMs`.
+ * Smoothly ramps `audio.volume` from its current level to `targetVolume` over `durationMs`
+ * using wall-clock elapsed time (immune to background tab setInterval throttling).
  * Resolves `true` if the ramp completed uninterrupted, `false` if superseded by a newer ramp.
  */
 function rampBgmVolume(
@@ -241,18 +274,17 @@ function rampBgmVolume(
   }
 
   return new Promise<boolean>((resolve) => {
+    const startedAt = Date.now();
     const stepMs = 25;
-    const totalSteps = Math.max(1, Math.round(durationMs / stepMs));
-    let step = 0;
 
     fadeTimer = setInterval(() => {
-      if (myGen !== fadeGeneration) {
+      if (myGen !== fadeGeneration || bgmAudio !== audio) {
         stopFadeTimer();
         resolve(false);
         return;
       }
-      step++;
-      const linear = Math.min(1, step / totalSteps);
+      const elapsed = Math.max(0, Date.now() - startedAt);
+      const linear = Math.min(1, elapsed / durationMs);
       // Smooth sine ease-in-out curve for natural station audio fade
       const eased = 0.5 - 0.5 * Math.cos(Math.PI * linear);
       const nextVol = Math.max(0, Math.min(1, startVolume + (clampedTarget - startVolume) * eased));
@@ -261,7 +293,7 @@ function rampBgmVolume(
       } catch {
         // ignore
       }
-      if (step >= totalSteps) {
+      if (linear >= 1) {
         stopFadeTimer();
         try {
           audio.volume = clampedTarget;
@@ -296,6 +328,7 @@ function shouldPlayNow(now: Date = lastEvalDate): {
   allowed: boolean;
   reason: BgmPlaybackStatus;
 } {
+  pruneExpiredAnnouncementLocks();
   if (!config.enabled) {
     return { allowed: false, reason: 'off' };
   }
@@ -332,8 +365,100 @@ function registerAutoplayUnlockOnce() {
   window.addEventListener('keydown', onInteract, { passive: true });
 }
 
-function ensureBgmAudioElement(): HTMLAudioElement | null {
+function ensureLifecycleListeners() {
+  if (lifecycleListenersRegistered || typeof window === 'undefined') return;
+  lifecycleListenersRegistered = true;
+  window.addEventListener('online', () => {
+    if (shouldPlayNow(lastEvalDate).allowed && (!bgmAudio || bgmAudio.paused || bgmAudio.error)) {
+      consecutiveErrors = 0;
+      stallRecoveryAttemptsOnTrack = 0;
+      void evaluateBgmPlayback(lastEvalDate, true);
+    }
+  });
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') {
+        tickBgmSchedule(lastEvalDate);
+      }
+    });
+  }
+}
+
+function destroyBgmAudioElement() {
+  stopFadeTimer();
+  fadeGeneration++;
+  if (bgmAudio) {
+    try {
+      bgmAudio.onended = null;
+      bgmAudio.onerror = null;
+      bgmAudio.onplaying = null;
+      bgmAudio.ontimeupdate = null;
+      bgmAudio.pause();
+      bgmAudio.removeAttribute('src');
+      bgmAudio.load();
+    } catch {
+      // ignore
+    }
+    bgmAudio = null;
+  }
+  currentTrackSrc = null;
+}
+
+function scheduleErrorRecovery(advanceTrack: boolean) {
+  const check = shouldPlayNow(lastEvalDate);
+  if (!check.allowed) {
+    emitState({ status: check.reason, isPlaying: false });
+    return;
+  }
+  const enabledTracks = getEnabledTracks();
+  if (enabledTracks.length === 0) {
+    emitState({ status: 'no_tracks', isPlaying: false });
+    return;
+  }
+
+  consecutiveErrors++;
+  clearErrorSkipTimer();
+  // Back off 12s only after trying every enabled track once, otherwise retry swiftly (900ms)
+  const delayMs = consecutiveErrors >= enabledTracks.length ? 12000 : 900;
+  if (consecutiveErrors >= enabledTracks.length) {
+    consecutiveErrors = 0;
+  }
+
+  errorSkipTimer = setTimeout(() => {
+    errorSkipTimer = null;
+    const recheck = shouldPlayNow(lastEvalDate);
+    if (!recheck.allowed) return;
+    const latestTracks = getEnabledTracks();
+    if (latestTracks.length === 0) return;
+
+    let targetTrack: BgmTrackItem | null = null;
+    if (!advanceTrack && currentTrackAudioKey) {
+      targetTrack = latestTracks.find((t) => t.audioKey === currentTrackAudioKey) || null;
+    }
+    if (!targetTrack) {
+      targetTrack = pickNextTrack(latestTracks, currentTrackAudioKey);
+      savedResumeTimeSec = 0;
+      stallRecoveryAttemptsOnTrack = 0;
+    }
+
+    if (targetTrack) {
+      void playTrack(targetTrack, {
+        withFadeIn: false,
+        forceReload: true,
+        seekToSec: advanceTrack ? 0 : savedResumeTimeSec,
+      });
+    }
+  }, delayMs);
+}
+
+function ensureBgmAudioElement(forceRecreate = false): HTMLAudioElement | null {
   if (typeof Audio === 'undefined') return null;
+  ensureLifecycleListeners();
+
+  if (forceRecreate || (bgmAudio && bgmAudio.error)) {
+    destroyBgmAudioElement();
+  }
+
   if (!bgmAudio) {
     const audio = new Audio();
     // Stream on-demand without loading entire playlist into browser RAM
@@ -342,11 +467,23 @@ function ensureBgmAudioElement(): HTMLAudioElement | null {
     audio.volume = 0;
 
     audio.onplaying = () => {
+      if (bgmAudio !== audio) return;
       consecutiveErrors = 0;
+      stallRecoveryAttemptsOnTrack = 0;
+      markProgress(audio.currentTime);
+    };
+
+    audio.ontimeupdate = () => {
+      if (bgmAudio !== audio) return;
+      if (Math.abs(audio.currentTime - lastProgressTimeSec) >= 0.25) {
+        markProgress(audio.currentTime);
+      }
     };
 
     audio.onended = () => {
       if (bgmAudio !== audio) return;
+      savedResumeTimeSec = 0;
+      stallRecoveryAttemptsOnTrack = 0;
       const check = shouldPlayNow(lastEvalDate);
       if (!check.allowed) {
         emitState({ status: check.reason, isPlaying: false });
@@ -358,38 +495,14 @@ function ensureBgmAudioElement(): HTMLAudioElement | null {
         emitState({ status: 'no_tracks', isPlaying: false });
         return;
       }
-      void playTrack(nextTrack, false);
+      void playTrack(nextTrack, { withFadeIn: false, forceReload: false, seekToSec: 0 });
     };
 
     audio.onerror = () => {
       if (bgmAudio !== audio) return;
-      const check = shouldPlayNow(lastEvalDate);
-      if (!check.allowed) {
-        emitState({ status: check.reason, isPlaying: false });
-        return;
-      }
-      const enabledTracks = getEnabledTracks();
-      if (enabledTracks.length === 0) {
-        emitState({ status: 'no_tracks', isPlaying: false });
-        return;
-      }
-      consecutiveErrors++;
-      clearErrorSkipTimer();
-      // If every enabled track errored, back off 15s instead of spinning network/CPU
-      const delayMs = consecutiveErrors >= enabledTracks.length ? 15000 : 800;
-      if (consecutiveErrors >= enabledTracks.length) {
-        consecutiveErrors = 0;
-      }
-      errorSkipTimer = setTimeout(() => {
-        errorSkipTimer = null;
-        const recheck = shouldPlayNow(lastEvalDate);
-        if (!recheck.allowed) return;
-        const latestTracks = getEnabledTracks();
-        const nextTrack = pickNextTrack(latestTracks, currentTrackAudioKey);
-        if (nextTrack) {
-          void playTrack(nextTrack, false);
-        }
-      }, delayMs);
+      isStartingPlayback = false;
+      destroyBgmAudioElement();
+      scheduleErrorRecovery(true);
     };
 
     bgmAudio = audio;
@@ -397,8 +510,15 @@ function ensureBgmAudioElement(): HTMLAudioElement | null {
   return bgmAudio;
 }
 
-async function playTrack(track: BgmTrackItem, withFadeIn: boolean): Promise<void> {
-  const audio = ensureBgmAudioElement();
+interface PlayTrackOptions {
+  withFadeIn: boolean;
+  forceReload?: boolean;
+  seekToSec?: number;
+}
+
+async function playTrack(track: BgmTrackItem, opts: PlayTrackOptions): Promise<void> {
+  const { withFadeIn, forceReload = false, seekToSec } = opts;
+  const audio = ensureBgmAudioElement(forceReload);
   if (!audio) return;
 
   const check = shouldPlayNow(lastEvalDate);
@@ -407,9 +527,18 @@ async function playTrack(track: BgmTrackItem, withFadeIn: boolean): Promise<void
     return;
   }
 
+  const myAttempt = ++playAttemptId;
+  isStartingPlayback = true;
+  startupBeganAtMs = Date.now();
   clearErrorSkipTimer();
+
   const nextSrc = resolveTrackStreamUrl(track);
-  const isSameSrc = currentTrackSrc === nextSrc && Boolean(audio.src);
+  const isSameSrc = !forceReload && currentTrackSrc === nextSrc && Boolean(audio.src) && !audio.error;
+
+  if (currentTrackAudioKey !== track.audioKey) {
+    savedResumeTimeSec = 0;
+    stallRecoveryAttemptsOnTrack = 0;
+  }
 
   currentTrackAudioKey = track.audioKey;
   currentTrackSrc = nextSrc;
@@ -417,13 +546,16 @@ async function playTrack(track: BgmTrackItem, withFadeIn: boolean): Promise<void
   if (!isSameSrc) {
     try {
       audio.src = nextSrc;
-      audio.currentTime = 0;
+      const startSec =
+        typeof seekToSec === 'number' && Number.isFinite(seekToSec) && seekToSec > 0 ? seekToSec : 0;
+      audio.currentTime = startSec;
     } catch {
-      // ignore
+      // ignore initial seek before metadata; will seek after play/loadedmetadata if needed
     }
   } else if (audio.ended) {
     try {
       audio.currentTime = 0;
+      savedResumeTimeSec = 0;
     } catch {
       // ignore
     }
@@ -445,13 +577,45 @@ async function playTrack(track: BgmTrackItem, withFadeIn: boolean): Promise<void
       await playPromise;
     }
   } catch (err: any) {
+    if (myAttempt !== playAttemptId) {
+      return;
+    }
+    isStartingPlayback = false;
     const name = String(err?.name || '');
     if (name === 'NotAllowedError') {
       registerAutoplayUnlockOnce();
       emitState({ status: 'autoplay_blocked', isPlaying: false });
+      return;
     }
+    // Any other failure (network drop, AbortError, broken stream element): destroy & auto-recover cleanly
+    destroyBgmAudioElement();
+    scheduleErrorRecovery(name !== 'AbortError');
     return;
   }
+
+  if (myAttempt !== playAttemptId) {
+    return;
+  }
+  isStartingPlayback = false;
+
+  // Apply deferred seek if we reloaded after a mid-song stall
+  if (
+    !isSameSrc &&
+    typeof seekToSec === 'number' &&
+    Number.isFinite(seekToSec) &&
+    seekToSec > 1 &&
+    audio.currentTime < 1
+  ) {
+    try {
+      if (!Number.isFinite(audio.duration) || seekToSec < audio.duration - 2) {
+        audio.currentTime = seekToSec;
+      }
+    } catch {
+      // ignore seek failure on unseekable stream
+    }
+  }
+
+  markProgress(audio.currentTime);
 
   // Re-check in case an announcement arrived during audio.play() startup
   const postCheck = shouldPlayNow(lastEvalDate);
@@ -465,7 +629,7 @@ async function playTrack(track: BgmTrackItem, withFadeIn: boolean): Promise<void
   if (withFadeIn) {
     emitState({ status: 'fading_in', isPlaying: true });
     const completed = await rampBgmVolume(audio, clampVolume(config.volume), config.fadeInMs);
-    if (completed && shouldPlayNow(lastEvalDate).allowed && !audio.paused) {
+    if (completed && myAttempt === playAttemptId && shouldPlayNow(lastEvalDate).allowed && !audio.paused) {
       emitState({ status: 'playing', isPlaying: true });
     }
   } else {
@@ -476,6 +640,9 @@ async function playTrack(track: BgmTrackItem, withFadeIn: boolean): Promise<void
 async function fadeOutAndPause(nextStatus: BgmPlaybackStatus, durationMs = config.fadeOutMs): Promise<void> {
   clearResumeDelayTimer();
   clearErrorSkipTimer();
+  playAttemptId++;
+  isStartingPlayback = false;
+
   const audio = bgmAudio;
   if (!audio || audio.paused) {
     stopFadeTimer();
@@ -484,10 +651,17 @@ async function fadeOutAndPause(nextStatus: BgmPlaybackStatus, durationMs = confi
     return;
   }
 
+  if (Number.isFinite(audio.currentTime) && audio.currentTime > 0) {
+    savedResumeTimeSec = audio.currentTime;
+  }
+
   emitState({ status: 'fading_out', isPlaying: true });
   const completed = await rampBgmVolume(audio, 0, durationMs);
-  if (completed) {
+  if (completed && bgmAudio === audio) {
     try {
+      if (Number.isFinite(audio.currentTime) && audio.currentTime > 0) {
+        savedResumeTimeSec = audio.currentTime;
+      }
       audio.pause();
     } catch {
       // ignore
@@ -504,6 +678,8 @@ async function evaluateBgmPlayback(now: Date = lastEvalDate, forceFadeIn = true)
     if (bgmAudio && !bgmAudio.paused) {
       await fadeOutAndPause(check.reason, config.fadeOutMs);
     } else {
+      playAttemptId++;
+      isStartingPlayback = false;
       emitState({ status: check.reason, isPlaying: false });
     }
     return;
@@ -515,8 +691,13 @@ async function evaluateBgmPlayback(now: Date = lastEvalDate, forceFadeIn = true)
     ? enabledTracks.find((t) => t.audioKey === currentTrackAudioKey) || null
     : null;
 
-  if (bgmAudio && !bgmAudio.paused && activeTrack) {
-    // Already playing a valid track — smoothly align volume if slider moved
+  // Do not interrupt an already in-flight track startup for the same valid track
+  if (isStartingPlayback && activeTrack) {
+    return;
+  }
+
+  if (bgmAudio && !bgmAudio.paused && !bgmAudio.ended && !bgmAudio.error && activeTrack) {
+    // Already playing a valid track — smoothly align volume if slider moved (unless fading)
     const targetVol = clampVolume(config.volume);
     if (
       runtimeState.status !== 'fading_in' &&
@@ -525,7 +706,9 @@ async function evaluateBgmPlayback(now: Date = lastEvalDate, forceFadeIn = true)
     ) {
       void rampBgmVolume(bgmAudio, targetVol, 220);
     }
-    emitState({ status: 'playing', isPlaying: true });
+    if (runtimeState.status !== 'fading_in' && runtimeState.status !== 'fading_out') {
+      emitState({ status: 'playing', isPlaying: true });
+    }
     return;
   }
 
@@ -535,15 +718,39 @@ async function evaluateBgmPlayback(now: Date = lastEvalDate, forceFadeIn = true)
     return;
   }
 
-  await playTrack(targetTrack, forceFadeIn);
+  await playTrack(targetTrack, { withFadeIn: forceFadeIn });
+}
+
+function buildBgmConfigSignature(c: BgmPlayerConfig): string {
+  return JSON.stringify({
+    enabled: c.enabled,
+    volume: c.volume,
+    scheduleMode: c.scheduleMode,
+    timeRanges: c.timeRanges,
+    tracks: (c.tracks || []).map((t) => ({
+      id: t.id,
+      audioKey: t.audioKey,
+      streamUrl: t.streamUrl,
+      order: t.order,
+      enabled: t.enabled,
+      updatedAt: t.updatedAt,
+    })),
+    fadeOutMs: c.fadeOutMs,
+    fadeInMs: c.fadeInMs,
+    resumeDelayMs: c.resumeDelayMs,
+    shuffle: c.shuffle,
+    canOwnPlayback: c.canOwnPlayback,
+  });
 }
 
 /**
  * Updates BGM configuration (called when AppSettings syncs or user edits settings)
- * and evaluates playback immediately.
+ * and evaluates playback only when configuration actually changed.
  */
 export function updateBgmConfig(partial: Partial<BgmPlayerConfig>, now?: Date): void {
+  const prevSig = buildBgmConfigSignature(config);
   const prevVolume = config.volume;
+
   config = {
     ...config,
     ...partial,
@@ -566,7 +773,12 @@ export function updateBgmConfig(partial: Partial<BgmPlayerConfig>, now?: Date): 
     lastEvalDate = now;
   }
 
-  // If only volume changed while actively playing, ramp smoothly right away
+  const nextSig = buildBgmConfigSignature(config);
+  if (nextSig === prevSig) {
+    return;
+  }
+
+  // If volume changed while actively playing, ramp smoothly right away
   if (
     bgmAudio &&
     !bgmAudio.paused &&
@@ -581,21 +793,99 @@ export function updateBgmConfig(partial: Partial<BgmPlayerConfig>, now?: Date): 
 }
 
 /**
- * Called on the server-synced 1-second clock tick so time-range boundaries
- * (e.g. 05:00 start / 22:00 end) trigger smooth fade-in / fade-out on the exact minute.
+ * Called on the server-synced 1-second clock tick so:
+ * 1. Time-range boundaries trigger smooth fade-in / fade-out on the exact minute
+ * 2. Silent mid-stream stalls, hung play() calls, missed `ended` events, or stuck volume=0
+ *    auto-recover seamlessly without ever requiring a browser refresh.
  */
 export function tickBgmSchedule(now: Date): void {
   lastEvalDate = now;
   const check = shouldPlayNow(now);
 
-  if (check.allowed) {
-    if ((!bgmAudio || bgmAudio.paused) && resumeDelayTimer === null && runtimeState.status !== 'autoplay_blocked') {
+  if (!check.allowed) {
+    if (bgmAudio && !bgmAudio.paused && runtimeState.status !== 'fading_out') {
+      void fadeOutAndPause(check.reason, config.fadeOutMs);
+    } else if (runtimeState.status !== check.reason && runtimeState.status !== 'fading_out') {
+      emitState({ status: check.reason, isPlaying: false });
+    }
+    return;
+  }
+
+  // Case 1: Startup hung while buffering for > STARTUP_TIMEOUT_MS -> reset and recover
+  if (isStartingPlayback) {
+    if (Date.now() - startupBeganAtMs > STARTUP_TIMEOUT_MS) {
+      isStartingPlayback = false;
+      playAttemptId++;
+      destroyBgmAudioElement();
+      scheduleErrorRecovery(true);
+    }
+    return;
+  }
+
+  // Case 2: Error recovery timer already scheduled -> let it fire
+  if (errorSkipTimer !== null || resumeDelayTimer !== null) {
+    return;
+  }
+
+  // Case 3: Browser missed firing `onended` while tab was backgrounded -> advance cleanly
+  if (bgmAudio && bgmAudio.ended) {
+    savedResumeTimeSec = 0;
+    stallRecoveryAttemptsOnTrack = 0;
+    const enabledTracks = getEnabledTracks();
+    const nextTrack = pickNextTrack(enabledTracks, currentTrackAudioKey);
+    if (nextTrack) {
+      void playTrack(nextTrack, { withFadeIn: false, forceReload: false, seekToSec: 0 });
+    }
+    return;
+  }
+
+  // Case 4: Not playing (paused or not yet created) and not blocked by autoplay policy -> start/resume
+  if (!bgmAudio || bgmAudio.paused) {
+    if (runtimeState.status !== 'autoplay_blocked') {
       void evaluateBgmPlayback(now, true);
     }
-  } else if (bgmAudio && !bgmAudio.paused && runtimeState.status !== 'fading_out') {
-    void fadeOutAndPause(check.reason, config.fadeOutMs);
-  } else if (runtimeState.status !== check.reason && runtimeState.status !== 'fading_out') {
-    emitState({ status: check.reason, isPlaying: false });
+    return;
+  }
+
+  // Case 5: Element is unpaused — monitor real currentTime progress to detect silent stream stalls!
+  const nowMs = Date.now();
+  const curTime = Number.isFinite(bgmAudio.currentTime) ? bgmAudio.currentTime : 0;
+
+  if (Math.abs(curTime - lastProgressTimeSec) >= 0.25) {
+    markProgress(curTime);
+  } else if (lastProgressAtMs > 0 && nowMs - lastProgressAtMs >= STALL_DETECTION_MS) {
+    // Stream froze silently for >= 10 seconds -> self-heal by recreating Audio element!
+    stallRecoveryAttemptsOnTrack++;
+    const shouldSkipTrack = stallRecoveryAttemptsOnTrack > 2;
+    const resumeAt = shouldSkipTrack ? 0 : savedResumeTimeSec;
+    if (shouldSkipTrack) {
+      stallRecoveryAttemptsOnTrack = 0;
+      savedResumeTimeSec = 0;
+    }
+
+    const enabledTracks = getEnabledTracks();
+    const targetTrack = shouldSkipTrack
+      ? pickNextTrack(enabledTracks, currentTrackAudioKey)
+      : enabledTracks.find((t) => t.audioKey === currentTrackAudioKey) || enabledTracks[0] || null;
+
+    destroyBgmAudioElement();
+    if (targetTrack) {
+      void playTrack(targetTrack, {
+        withFadeIn: true,
+        forceReload: true,
+        seekToSec: resumeAt,
+      });
+    }
+    return;
+  }
+
+  // Case 6: Guard against silent stuck volume (e.g. volume=0 after an interrupted fade)
+  if (
+    fadeTimer === null &&
+    runtimeState.status === 'playing' &&
+    Math.abs(bgmAudio.volume - config.volume) > 0.02
+  ) {
+    void rampBgmVolume(bgmAudio, config.volume, 250);
   }
 }
 
@@ -605,14 +895,18 @@ export function tickBgmSchedule(now: Date): void {
  */
 export async function pauseBgmForAnnouncement(label = 'announce'): Promise<string> {
   const lockId = `${label}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-  activeAnnouncementLocks.add(lockId);
+  activeAnnouncementLocks.set(lockId, Date.now());
   clearResumeDelayTimer();
   clearErrorSkipTimer();
 
   if (bgmAudio && !bgmAudio.paused) {
     await fadeOutAndPause('paused_for_announcement', config.fadeOutMs);
-  } else if (config.enabled) {
-    emitState({ status: 'paused_for_announcement', isPlaying: false });
+  } else {
+    playAttemptId++;
+    isStartingPlayback = false;
+    if (config.enabled) {
+      emitState({ status: 'paused_for_announcement', isPlaying: false });
+    }
   }
 
   return lockId;
@@ -627,6 +921,7 @@ export function releaseBgmFromAnnouncement(lockId?: string | null): void {
     activeAnnouncementLocks.delete(lockId);
   }
 
+  pruneExpiredAnnouncementLocks();
   if (activeAnnouncementLocks.size > 0) {
     return;
   }
@@ -646,6 +941,7 @@ export function releaseBgmFromAnnouncement(lockId?: string | null): void {
 
   resumeDelayTimer = setTimeout(() => {
     resumeDelayTimer = null;
+    pruneExpiredAnnouncementLocks();
     if (activeAnnouncementLocks.size === 0) {
       void evaluateBgmPlayback(lastEvalDate, true);
     }
@@ -656,26 +952,17 @@ export function releaseBgmFromAnnouncement(lockId?: string | null): void {
  * Completely stops and resets BGM playback (for tests or full teardown).
  */
 export function stopBgmCompletely(): void {
-  stopFadeTimer();
-  fadeGeneration++;
   clearResumeDelayTimer();
   clearErrorSkipTimer();
   activeAnnouncementLocks.clear();
+  playAttemptId++;
+  isStartingPlayback = false;
   consecutiveErrors = 0;
-  if (bgmAudio) {
-    try {
-      bgmAudio.onended = null;
-      bgmAudio.onerror = null;
-      bgmAudio.onplaying = null;
-      bgmAudio.pause();
-      bgmAudio.removeAttribute('src');
-      bgmAudio.load();
-    } catch {
-      // ignore
-    }
-    bgmAudio = null;
-  }
+  stallRecoveryAttemptsOnTrack = 0;
+  savedResumeTimeSec = 0;
+  lastProgressTimeSec = -1;
+  lastProgressAtMs = 0;
+  destroyBgmAudioElement();
   currentTrackAudioKey = null;
-  currentTrackSrc = null;
   emitState({ status: 'off', isPlaying: false, currentTrackId: null, currentTrackFileName: null });
 }

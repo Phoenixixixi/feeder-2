@@ -445,7 +445,7 @@ export default function App() {
 
   // Evaluate BGM time-range boundaries & cross-tab ownership on every server-synced 1s clock tick
   useEffect(() => {
-    if (!isSettingsLoaded || !appSettings) return;
+    if (!isSettingsLoaded) return;
     const canOwn = activeTab === 'pids' || !isAnotherPidsTabAliveInBrowser();
     if (lastBgmCanOwnRef.current !== canOwn) {
       lastBgmCanOwnRef.current = canOwn;
@@ -453,7 +453,7 @@ export default function App() {
     } else {
       tickBgmSchedule(currentTime);
     }
-  }, [currentTime, isSettingsLoaded, appSettings, activeTab]);
+  }, [currentTime, isSettingsLoaded, activeTab]);
 
   // Clean up BGM player on App unmount
   useEffect(() => {
