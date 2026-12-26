@@ -145,6 +145,9 @@ let inMemorySettings: AppSettings = {
 };
 let hasFetchedSettingsFromDb = false;
 let settingsFetchInFlight: Promise<AppSettings> | null = null;
+let settingsMutationGeneration = 0;
+let settingsMutationsInFlight = 0;
+let settingsPollTimer: ReturnType<typeof setInterval> | null = null;
 const settingsSubscribers = new Set<(settings: AppSettings) => void>();
 
 export function hasLoadedAppSettingsFromDb(): boolean {
@@ -240,12 +243,14 @@ async function uploadAudioToMongo(
     fileName?: string;
     dataUrl: string;
     aliasFor?: string | null;
+    durationSec?: number;
   },
   onProgress?: (percent: number, stepText: string) => void
 ): Promise<any> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', '/api/audio');
+    xhr.withCredentials = true;
     xhr.setRequestHeader('Content-Type', 'application/json');
 
     xhr.upload.onprogress = (event) => {
@@ -1237,25 +1242,33 @@ export async function applyCustomAlertToAllSchedules(
 }
 
 async function fetchAndSyncAppSettings(): Promise<AppSettings> {
+  if (settingsMutationsInFlight > 0) {
+    return { ...inMemorySettings };
+  }
   if (settingsFetchInFlight) {
     return settingsFetchInFlight;
   }
 
   const requestAccountId = activeSoundAccountId || DEFAULT_SOUND_ACCOUNT_ID;
   const requestGen = settingsAccountGeneration;
+  const requestMutationGen = settingsMutationGeneration;
 
   settingsFetchInFlight = (async () => {
     const res = await fetch(
       `/api/settings?accountId=${encodeURIComponent(requestAccountId)}`,
-      { cache: 'no-store' }
+      { cache: 'no-store', credentials: 'include' }
     );
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}`);
     }
     const data = await res.json();
 
-    // Ignore stale response if active sound account switched mid-request
-    if (requestGen !== settingsAccountGeneration) {
+    // Ignore stale response if active sound account switched OR a write/upload occurred mid-request
+    if (
+      requestGen !== settingsAccountGeneration ||
+      requestMutationGen !== settingsMutationGeneration ||
+      settingsMutationsInFlight > 0
+    ) {
       return { ...inMemorySettings };
     }
 
@@ -1273,26 +1286,67 @@ async function fetchAndSyncAppSettings(): Promise<AppSettings> {
       }
     }
 
-    const rawBgmTracks: BgmTrackItem[] = Array.isArray(data.bgmTracks)
-      ? data.bgmTracks
-          .filter((t: any) => t && typeof t.audioKey === 'string' && t.audioKey.trim())
-          .map((t: any, idx: number) => ({
-            id: String(t.id || t.audioKey),
-            audioKey: String(t.audioKey).trim(),
-            fileName: String(t.fileName || `${t.audioKey}.mp3`),
-            streamUrl:
-              typeof t.streamUrl === 'string' && t.streamUrl.trim()
-                ? t.streamUrl.trim()
-                : buildAudioStreamUrl(String(t.audioKey).trim(), t.updatedAt),
-            durationSec:
-              typeof t.durationSec === 'number' && Number.isFinite(t.durationSec) && t.durationSec > 0
-                ? t.durationSec
-                : undefined,
-            order: typeof t.order === 'number' ? t.order : idx,
-            enabled: t.enabled !== false,
-            updatedAt: typeof t.updatedAt === 'string' ? t.updatedAt : undefined,
-          }))
-      : [];
+    const serverSupportsBgm = 'bgmTracks' in data && Array.isArray(data.bgmTracks);
+    let resolvedBgmTracks: BgmTrackItem[] = [];
+
+    if (serverSupportsBgm) {
+      resolvedBgmTracks = data.bgmTracks
+        .filter((t: any) => t && typeof t.audioKey === 'string' && t.audioKey.trim())
+        .map((t: any, idx: number) => ({
+          id: String(t.id || t.audioKey),
+          audioKey: String(t.audioKey).trim(),
+          fileName: String(t.fileName || `${t.audioKey}.mp3`),
+          streamUrl:
+            typeof t.streamUrl === 'string' && t.streamUrl.trim()
+              ? t.streamUrl.trim()
+              : buildAudioStreamUrl(String(t.audioKey).trim(), t.updatedAt),
+          durationSec:
+            typeof t.durationSec === 'number' && Number.isFinite(t.durationSec) && t.durationSec > 0
+              ? t.durationSec
+              : undefined,
+          order: typeof t.order === 'number' ? t.order : idx,
+          enabled: t.enabled !== false,
+          updatedAt: typeof t.updatedAt === 'string' ? t.updatedAt : undefined,
+        }));
+    } else {
+      // Fallback if backend hasn't been restarted with new /api/settings BGM fields yet:
+      // never wipe locally known tracks, and also recover any uploaded bgm_* files from /api/audio
+      const localTracks = Array.isArray(inMemorySettings.bgmTracks) ? inMemorySettings.bgmTracks : [];
+      const localByKey = new Map<string, BgmTrackItem>();
+      for (const t of localTracks) {
+        if (t?.audioKey) localByKey.set(t.audioKey, t);
+      }
+      const metaMap = await refreshAudioMetaCache(false);
+      // Re-check mutation generation after async audio meta fetch
+      if (
+        requestGen !== settingsAccountGeneration ||
+        requestMutationGen !== settingsMutationGeneration ||
+        settingsMutationsInFlight > 0
+      ) {
+        return { ...inMemorySettings };
+      }
+      const seenKeys = new Set<string>();
+      for (const t of localTracks) {
+        if (!t?.audioKey || seenKeys.has(t.audioKey)) continue;
+        seenKeys.add(t.audioKey);
+        resolvedBgmTracks.push({ ...t, order: resolvedBgmTracks.length });
+      }
+      for (const entry of metaMap.values()) {
+        if (!entry.key || !entry.key.startsWith('bgm_') || seenKeys.has(entry.key)) continue;
+        seenKeys.add(entry.key);
+        const prev = localByKey.get(entry.key);
+        resolvedBgmTracks.push({
+          id: prev?.id || entry.key,
+          audioKey: entry.key,
+          fileName: prev?.fileName || entry.fileName || `${entry.key}.mp3`,
+          streamUrl: buildAudioStreamUrl(entry.key, entry.updatedAt),
+          ...(prev?.durationSec ? { durationSec: prev.durationSec } : {}),
+          order: resolvedBgmTracks.length,
+          enabled: prev ? prev.enabled !== false : true,
+          updatedAt: entry.updatedAt || prev?.updatedAt,
+        });
+      }
+    }
 
     inMemorySettings = {
       gateAnimationEnabled: data.gateAnimationEnabled === true,
@@ -1303,24 +1357,35 @@ async function fetchAndSyncAppSettings(): Promise<AppSettings> {
       bgmVolume:
         typeof data.bgmVolume === 'number' && Number.isFinite(data.bgmVolume)
           ? Math.max(0.05, Math.min(1, data.bgmVolume))
-          : 0.25,
-      bgmEnabled: data.bgmEnabled === true,
-      bgmScheduleMode: data.bgmScheduleMode === 'time_ranges' ? 'time_ranges' : 'all_day',
-      bgmTimeRanges: Array.isArray(data.bgmTimeRanges) ? data.bgmTimeRanges : [],
-      bgmTracks: rawBgmTracks,
+          : inMemorySettings.bgmVolume ?? 0.25,
+      bgmEnabled:
+        typeof data.bgmEnabled === 'boolean'
+          ? data.bgmEnabled
+          : inMemorySettings.bgmEnabled === true,
+      bgmScheduleMode:
+        data.bgmScheduleMode === 'time_ranges' || data.bgmScheduleMode === 'all_day'
+          ? data.bgmScheduleMode
+          : inMemorySettings.bgmScheduleMode || 'all_day',
+      bgmTimeRanges: Array.isArray(data.bgmTimeRanges)
+        ? data.bgmTimeRanges
+        : inMemorySettings.bgmTimeRanges || [],
+      bgmTracks: resolvedBgmTracks,
       bgmFadeOutMs:
         typeof data.bgmFadeOutMs === 'number' && Number.isFinite(data.bgmFadeOutMs)
           ? Math.max(200, Math.min(5000, Math.round(data.bgmFadeOutMs)))
-          : 1200,
+          : inMemorySettings.bgmFadeOutMs ?? 1200,
       bgmFadeInMs:
         typeof data.bgmFadeInMs === 'number' && Number.isFinite(data.bgmFadeInMs)
           ? Math.max(200, Math.min(6000, Math.round(data.bgmFadeInMs)))
-          : 1500,
+          : inMemorySettings.bgmFadeInMs ?? 1500,
       bgmResumeDelayMs:
         typeof data.bgmResumeDelayMs === 'number' && Number.isFinite(data.bgmResumeDelayMs)
           ? Math.max(0, Math.min(5000, Math.round(data.bgmResumeDelayMs)))
-          : 500,
-      bgmShuffle: data.bgmShuffle === true,
+          : inMemorySettings.bgmResumeDelayMs ?? 500,
+      bgmShuffle:
+        typeof data.bgmShuffle === 'boolean'
+          ? data.bgmShuffle
+          : inMemorySettings.bgmShuffle === true,
       chimeVolumePercent:
         typeof data.chimeVolumePercent === 'number' && Number.isFinite(data.chimeVolumePercent)
           ? Math.max(5, Math.min(100, Math.round(data.chimeVolumePercent)))
@@ -1549,15 +1614,22 @@ export function subscribeAppSettings(
     }
   };
 
-  void pullSettings();
-  const interval = setInterval(() => {
+  if (!hasFetchedSettingsFromDb) {
     void pullSettings();
-  }, 6000);
+  }
+  if (settingsPollTimer === null) {
+    settingsPollTimer = setInterval(() => {
+      void fetchAndSyncAppSettings().catch(() => {});
+    }, 6000);
+  }
 
   return () => {
     isMounted = false;
-    clearInterval(interval);
     settingsSubscribers.delete(onData);
+    if (settingsSubscribers.size === 0 && settingsPollTimer !== null) {
+      clearInterval(settingsPollTimer);
+      settingsPollTimer = null;
+    }
   };
 }
 
@@ -1567,6 +1639,8 @@ export function subscribeAppSettings(
 export async function updateAppSetting(updates: Partial<AppSettings>): Promise<void> {
   const now = new Date().toISOString();
   const targetAccountId = activeSoundAccountId || DEFAULT_SOUND_ACCOUNT_ID;
+  settingsMutationGeneration += 1;
+  settingsMutationsInFlight += 1;
   inMemorySettings = {
     ...inMemorySettings,
     ...updates,
@@ -1579,6 +1653,7 @@ export async function updateAppSetting(updates: Partial<AppSettings>): Promise<v
     const res = await fetch(`/api/settings?accountId=${encodeURIComponent(targetAccountId)}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
       body: JSON.stringify({
         ...updates,
         accountId: targetAccountId,
@@ -1586,11 +1661,14 @@ export async function updateAppSetting(updates: Partial<AppSettings>): Promise<v
       }),
     });
     if (!res.ok) {
-      throw new Error(`Failed to update settings: ${res.statusText}`);
+      const errData = await res.json().catch(() => ({}));
+      throw new Error(errData?.error || `Failed to update settings: ${res.statusText}`);
     }
   } catch (err) {
     console.error('Failed to update MongoDB app settings:', err);
     throw err;
+  } finally {
+    settingsMutationsInFlight = Math.max(0, settingsMutationsInFlight - 1);
   }
 }
 
@@ -1719,41 +1797,52 @@ export async function uploadBgmTrack(
   const audioKey = `bgm_${Date.now()}_${rand}`;
   const cleanFileName = (fileName || `${audioKey}.mp3`).trim();
 
-  onProgress?.(15, `Mengunggah ${cleanFileName} ke MongoDB Atlas...`);
-  const uploadRes = await uploadAudioToMongo(
-    {
-      key: audioKey,
-      scheduleId: 'bgm',
-      slot: 'bgm',
-      lang: 'id',
+  settingsMutationGeneration += 1;
+  settingsMutationsInFlight += 1;
+  try {
+    onProgress?.(15, `Mengunggah ${cleanFileName} ke MongoDB Atlas...`);
+    const uploadRes = await uploadAudioToMongo(
+      {
+        key: audioKey,
+        scheduleId: 'bgm',
+        slot: 'bgm',
+        lang: 'id',
+        fileName: cleanFileName,
+        dataUrl,
+        ...(typeof durationSec === 'number' && Number.isFinite(durationSec) && durationSec > 0
+          ? { durationSec: Number(durationSec.toFixed(1)) }
+          : {}),
+      },
+      onProgress
+    );
+
+    const versionTs = uploadRes?.updatedAt || now;
+    const streamUrl = uploadRes?.streamUrl || buildAudioStreamUrl(audioKey, versionTs);
+
+    const currentTracks = Array.isArray(inMemorySettings.bgmTracks) ? [...inMemorySettings.bgmTracks] : [];
+    const newTrack: BgmTrackItem = {
+      id: audioKey,
+      audioKey,
       fileName: cleanFileName,
-      dataUrl,
-    },
-    onProgress
-  );
+      streamUrl,
+      ...(typeof durationSec === 'number' && Number.isFinite(durationSec) && durationSec > 0
+        ? { durationSec: Number(durationSec.toFixed(1)) }
+        : {}),
+      order: currentTracks.length,
+      enabled: true,
+      updatedAt: versionTs,
+    };
 
-  const versionTs = uploadRes?.updatedAt || now;
-  const streamUrl = uploadRes?.streamUrl || buildAudioStreamUrl(audioKey, versionTs);
-
-  const currentTracks = Array.isArray(inMemorySettings.bgmTracks) ? [...inMemorySettings.bgmTracks] : [];
-  const newTrack: BgmTrackItem = {
-    id: audioKey,
-    audioKey,
-    fileName: cleanFileName,
-    streamUrl,
-    ...(typeof durationSec === 'number' && Number.isFinite(durationSec) && durationSec > 0
-      ? { durationSec: Number(durationSec.toFixed(1)) }
-      : {}),
-    order: currentTracks.length,
-    enabled: true,
-    updatedAt: versionTs,
-  };
-
-  const nextTracks = [...currentTracks, newTrack].map((t, idx) => ({ ...t, order: idx }));
-  onProgress?.(92, 'Menyimpan daftar playlist musik latar...');
-  await updateAppSetting({ bgmTracks: nextTracks });
-  onProgress?.(100, `${cleanFileName} berhasil ditambahkan!`);
-  return newTrack;
+    const nextTracks = [...currentTracks.filter((t) => t.audioKey !== audioKey), newTrack].map(
+      (t, idx) => ({ ...t, order: idx })
+    );
+    onProgress?.(92, 'Menyimpan daftar playlist musik latar...');
+    await updateAppSetting({ bgmTracks: nextTracks });
+    onProgress?.(100, `${cleanFileName} berhasil ditambahkan!`);
+    return newTrack;
+  } finally {
+    settingsMutationsInFlight = Math.max(0, settingsMutationsInFlight - 1);
+  }
 }
 
 /**
@@ -1768,16 +1857,24 @@ export async function deleteBgmTrack(trackId: string, audioKey?: string): Promis
     .filter((t) => t.id !== trackId && (!keyToDelete || t.audioKey !== keyToDelete))
     .map((t, idx) => ({ ...t, order: idx }));
 
-  await updateAppSetting({ bgmTracks: nextTracks });
-
-  if (keyToDelete) {
-    try {
-      audioMetaFetchedAt = 0;
-      await fetch(`/api/audio/${encodeURIComponent(keyToDelete)}`, {
-        method: 'DELETE',
-      });
-    } catch (err) {
-      console.warn(`Could not delete BGM audio ${keyToDelete} from MongoDB:`, err);
+  settingsMutationGeneration += 1;
+  settingsMutationsInFlight += 1;
+  try {
+    // Delete binary from audio_files first so GET /api/settings reconciliation never resurrects it
+    if (keyToDelete) {
+      try {
+        audioMetaFetchedAt = 0;
+        await fetch(`/api/audio/${encodeURIComponent(keyToDelete)}`, {
+          method: 'DELETE',
+          credentials: 'include',
+        });
+      } catch (err) {
+        console.warn(`Could not delete BGM audio ${keyToDelete} from MongoDB:`, err);
+      }
     }
+
+    await updateAppSetting({ bgmTracks: nextTracks });
+  } finally {
+    settingsMutationsInFlight = Math.max(0, settingsMutationsInFlight - 1);
   }
 }

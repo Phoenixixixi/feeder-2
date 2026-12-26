@@ -1359,12 +1359,18 @@ app.get('/api/settings', async (req, res) => {
         ? req.query.accountId.trim()
         : DEFAULT_SOUND_ACCOUNT_ID;
 
-    const [settings, universalDocs] = await Promise.all([
+    const [settings, universalDocs, bgmAudioDocs] = await Promise.all([
       settingsColl.findOne({ _id: 'pids_config' }),
       audioColl
         .find(
           { _id: { $in: ['universal_pre_open', 'universal_pre_open_en'] } },
           { projection: { _id: 1, key: 1, fileName: 1, updatedAt: 1 } }
+        )
+        .toArray(),
+      audioColl
+        .find(
+          { $or: [{ slot: 'bgm' }, { _id: /^bgm_/ }] },
+          { projection: { _id: 1, key: 1, fileName: 1, durationSec: 1, updatedAt: 1 } }
         )
         .toArray(),
     ]);
@@ -1401,15 +1407,76 @@ app.get('/api/settings', async (req, res) => {
 
     const baseRest = settings ? (({ _id, ...rest }) => rest)(settings) : { gateAnimationEnabled: false };
     const resolvedBgm = resolveGlobalBgmSettings(baseRest);
-    const hydratedBgmTracks = resolvedBgm.bgmTracks.map((t) => ({
-      ...t,
-      streamUrl: buildAudioStreamUrl(t.audioKey, t.updatedAt),
-    }));
+
+    // Reconcile pids_config.bgmTracks with actual audio_files BGM documents so newly uploaded tracks never vanish
+    const bgmDocByKey = new Map<string, any>();
+    for (const d of bgmAudioDocs) {
+      const k = String(d.key || d._id || '').trim();
+      if (k) bgmDocByKey.set(k, d);
+    }
+
+    const mergedTracks: Array<{
+      id: string;
+      audioKey: string;
+      fileName: string;
+      streamUrl: string;
+      durationSec?: number;
+      order: number;
+      enabled: boolean;
+      updatedAt?: string;
+    }> = [];
+    const seenTrackKeys = new Set<string>();
+
+    for (const t of resolvedBgm.bgmTracks) {
+      const doc = bgmDocByKey.get(t.audioKey);
+      // Skip tracks whose binary has already been deleted from audio_files (unless audio_files query was empty due to transient state)
+      if (!doc && bgmAudioDocs.length > 0) continue;
+      if (!doc && !t.updatedAt) continue;
+      seenTrackKeys.add(t.audioKey);
+      const effectiveUpdatedAt = doc?.updatedAt || t.updatedAt;
+      const effectiveDur =
+        typeof t.durationSec === 'number' && Number.isFinite(t.durationSec) && t.durationSec > 0
+          ? t.durationSec
+          : typeof doc?.durationSec === 'number' && Number.isFinite(doc.durationSec) && doc.durationSec > 0
+          ? doc.durationSec
+          : undefined;
+      mergedTracks.push({
+        ...t,
+        fileName: t.fileName || doc?.fileName || `${t.audioKey}.mp3`,
+        ...(effectiveDur ? { durationSec: effectiveDur } : {}),
+        ...(effectiveUpdatedAt ? { updatedAt: effectiveUpdatedAt } : {}),
+        streamUrl: buildAudioStreamUrl(t.audioKey, effectiveUpdatedAt),
+        order: mergedTracks.length,
+      });
+    }
+
+    // Append any BGM audio docs that exist in audio_files but weren't yet saved into pids_config.bgmTracks
+    const extraBgmDocs = bgmAudioDocs
+      .filter((d: any) => {
+        const k = String(d.key || d._id || '').trim();
+        return k && !seenTrackKeys.has(k);
+      })
+      .sort((a: any, b: any) => String(a.updatedAt || a._id || '').localeCompare(String(b.updatedAt || b._id || '')));
+
+    for (const doc of extraBgmDocs) {
+      const k = String(doc.key || doc._id).trim();
+      const dur = Number(doc.durationSec);
+      mergedTracks.push({
+        id: k,
+        audioKey: k,
+        fileName: String(doc.fileName || `${k}.mp3`),
+        streamUrl: buildAudioStreamUrl(k, doc.updatedAt),
+        ...(Number.isFinite(dur) && dur > 0 ? { durationSec: Number(dur.toFixed(1)) } : {}),
+        order: mergedTracks.length,
+        enabled: true,
+        ...(doc.updatedAt ? { updatedAt: doc.updatedAt } : {}),
+      });
+    }
 
     res.json({
       ...baseRest,
       ...resolvedBgm,
-      bgmTracks: hydratedBgmTracks,
+      bgmTracks: mergedTracks,
       ...resolveAudioSettings(activeAudioSource),
       soundAccountId: String(activeAccount?._id || DEFAULT_SOUND_ACCOUNT_ID),
       soundAccountName: String(activeAccount?.name || 'Akun Utama (Default)'),
@@ -1603,7 +1670,7 @@ app.put('/api/settings', requireAdminAuth, async (req, res) => {
 // SAVE audio (Single document up to 16MB in MongoDB Atlas!)
 app.post('/api/audio', requireAdminAuth, async (req, res) => {
   try {
-    const { key, scheduleId, slot, lang, fileName, dataUrl, aliasFor } = req.body;
+    const { key, scheduleId, slot, lang, fileName, dataUrl, aliasFor, durationSec } = req.body;
     if (!key) {
       return res.status(400).json({ error: 'Audio key is required' });
     }
@@ -1621,8 +1688,9 @@ app.post('/api/audio', requireAdminAuth, async (req, res) => {
 
     const now = new Date().toISOString();
     const finalDataUrl = aliasFor ? '' : dataUrl;
+    const parsedDur = Number(durationSec);
 
-    const record = {
+    const record: Record<string, any> = {
       _id: key,
       key,
       scheduleId: scheduleId || '',
@@ -1635,11 +1703,42 @@ app.post('/api/audio', requireAdminAuth, async (req, res) => {
       normalizedAt: null,
       updatedAt: now,
     };
+    if (Number.isFinite(parsedDur) && parsedDur > 0) {
+      record.durationSec = Number(parsedDur.toFixed(1));
+    }
 
     await audioColl.updateOne({ _id: key }, { $set: record }, { upsert: true });
     await evictServerAudioCache(key);
     if (aliasFor) await evictServerAudioCache(aliasFor);
     invalidateSchedulesResponseCache();
+
+    // If this is a BGM track, atomically register it in pids_config.bgmTracks so polling never wipes it
+    if (!aliasFor && (slot === 'bgm' || String(key).startsWith('bgm_'))) {
+      const settingsColl = database.collection('settings');
+      const existingSettings = await settingsColl.findOne({ _id: 'pids_config' });
+      const existingTracks = sanitizeBgmTracks(existingSettings?.bgmTracks);
+      if (!existingTracks.some((t) => t.audioKey === key)) {
+        const nextTracks = [
+          ...existingTracks,
+          {
+            id: key,
+            audioKey: key,
+            fileName: String(fileName || `${key}.mp3`).slice(0, 180),
+            ...(Number.isFinite(parsedDur) && parsedDur > 0
+              ? { durationSec: Number(parsedDur.toFixed(1)) }
+              : {}),
+            order: existingTracks.length,
+            enabled: true,
+            updatedAt: now,
+          },
+        ];
+        await settingsColl.updateOne(
+          { _id: 'pids_config' },
+          { $set: { bgmTracks: nextTracks, updatedAt: now } },
+          { upsert: true }
+        );
+      }
+    }
 
     if (!aliasFor && finalDataUrl) {
       const decoded = parseAudioDataUrlBuffer(finalDataUrl);
@@ -2127,6 +2226,19 @@ app.delete('/api/audio/:key', requireAdminAuth, async (req, res) => {
     const audioColl = database.collection('audio_files');
 
     await audioColl.deleteMany({ $or: [{ _id: key }, { aliasFor: key }] });
+    if (String(key).startsWith('bgm_')) {
+      const settingsColl = database.collection('settings');
+      const existingSettings = await settingsColl.findOne({ _id: 'pids_config' });
+      if (Array.isArray(existingSettings?.bgmTracks)) {
+        const filtered = sanitizeBgmTracks(existingSettings.bgmTracks).filter(
+          (t) => t.audioKey !== key && t.id !== key
+        );
+        await settingsColl.updateOne(
+          { _id: 'pids_config' },
+          { $set: { bgmTracks: filtered, updatedAt: new Date().toISOString() } }
+        );
+      }
+    }
     await evictServerAudioCache(key);
     invalidateSchedulesResponseCache();
     res.json({ success: true, deletedKey: key });
